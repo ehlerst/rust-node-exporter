@@ -36,7 +36,7 @@ check:
   stage: build
   image: rust:latest
   before_script:
-    - apt-get update && apt-get install -y --no-install-recommends protobuf-compiler dpkg-dev ${CROSS_PKGS}
+    - apt-get update && apt-get install -y protobuf-compiler dpkg-dev ${CROSS_PKGS}
     - rustup target add "${RUST_TARGET}"
   script:
     - |
@@ -119,7 +119,7 @@ build:arm64:
     DEB_SUFFIX: arm64
     RUST_TARGET: aarch64-unknown-linux-gnu
     CROSS_CC: aarch64-linux-gnu-gcc
-    CROSS_PKGS: gcc-aarch64-linux-gnu
+    CROSS_PKGS: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
   rules:
     - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
     - if: $CI_PIPELINE_SOURCE == "web"
@@ -134,7 +134,7 @@ build:armv7:
     DEB_SUFFIX: armv7-armhf
     RUST_TARGET: armv7-unknown-linux-gnueabihf
     CROSS_CC: arm-linux-gnueabihf-gcc
-    CROSS_PKGS: gcc-arm-linux-gnueabihf
+    CROSS_PKGS: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
   rules:
     - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
     - if: $CI_PIPELINE_SOURCE == "web"
@@ -149,7 +149,7 @@ build:armv6:
     DEB_SUFFIX: armv6-armhf
     RUST_TARGET: arm-unknown-linux-gnueabihf
     CROSS_CC: arm-linux-gnueabihf-gcc
-    CROSS_PKGS: gcc-arm-linux-gnueabihf
+    CROSS_PKGS: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
   allow_failure: true
   rules:
     - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
