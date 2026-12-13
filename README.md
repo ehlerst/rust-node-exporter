@@ -100,6 +100,51 @@ triggers one final scrape + export flush before a clean exit
 (`SPEC.md` §5). `Restart=on-failure` restarts the service if the
 process exits non-zero.
 
+## TrueNAS SCALE (Docker / Custom App)
+
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to
+Docker Hub on every `v*` tag: `ehlers320/rust-node-exporter:<version>` (and
+`:latest`).
+
+On TrueNAS SCALE, go to **Apps → Discover Apps → Custom App → Install via
+YAML** and paste:
+
+```yaml
+services:
+  rust-node-exporter:
+    image: ehlers320/rust-node-exporter:latest
+    container_name: rust-node-exporter
+    pid: host
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - /proc:/proc:ro
+      - /sys:/sys:ro
+      # Optional — only needed for the SMART collector
+      # (--collectors all,smart). smartctl ships in the image.
+      #cap_add: [SYS_RAWIO]
+      #- /dev:/dev:ro
+    command: --endpoint http://127.0.0.1:4317 --interval 30 --collectors all
+```
+
+Notes:
+
+- `network_mode: host` + `pid: host` let the container read the host's
+  `/proc` and `/sys` and reach a collector running on the host at
+  `http://127.0.0.1:4317`. For a collector in a different network, point
+  `--endpoint` at it instead (e.g. `http://otel-collector:4317`).
+- The default command runs every collector; enable SMART metrics with
+  `--collectors all,smart` **and** uncomment the `cap_add` / `/dev` lines
+  above.
+- Plain Docker without TrueNAS works too:
+
+  ```sh
+  docker run -d --name rust-node-exporter --pid host --network host \
+    -v /proc:/proc:ro -v /sys:/sys:ro \
+    ehlers320/rust-node-exporter:latest \
+    --endpoint http://127.0.0.1:4317 --interval 30 --collectors all
+  ```
+
 ## Benchmarks
 
 Measured on x86-64 Linux (AMD Ryzen 7 5800H, 16 threads, 28 GiB RAM),
