@@ -118,7 +118,6 @@ services:
     network_mode: host
     restart: unless-stopped
     volumes:
-      - /proc:/proc:ro
       - /sys:/sys:ro
       # Optional — only needed for the SMART collector
       # (--collectors all,smart). smartctl ships in the image.
@@ -129,10 +128,17 @@ services:
 
 Notes:
 
-- `network_mode: host` + `pid: host` let the container read the host's
-  `/proc` and `/sys` and reach a collector running on the host at
-  `http://127.0.0.1:4317`. For a collector in a different network, point
-  `--endpoint` at it instead (e.g. `http://otel-collector:4317`).
+- Do **not** bind-mount `/proc:/proc:ro` on TrueNAS SCALE (25.10.8+): `runc`
+  fails during container init with
+  `open /proc/thread-self/attr/apparmor/exec: read-only file system` (even
+  with `apparmor:unconfined`). With `pid: host` + `network_mode: host`, the
+  container already gets a host-scoped procfs mount (CPU, memory, diskstats,
+  netdev, ZFS, etc.), though `/proc/mounts` reflects the container's mount
+  namespace rather than the host's.
+- `network_mode: host` + `pid: host` let the container reach a collector
+  running on the host at `http://127.0.0.1:4317`. For a collector in a
+  different network, point `--endpoint` at it instead (e.g.
+  `http://otel-collector:4317`).
 - The default command runs every collector; enable SMART metrics with
   `--collectors all,smart` **and** uncomment the `cap_add` / `/dev` lines
   above.
@@ -140,7 +146,7 @@ Notes:
 
   ```sh
   docker run -d --name rust-node-exporter --pid host --network host \
-    -v /proc:/proc:ro -v /sys:/sys:ro \
+    -v /sys:/sys:ro \
     ehlers320/rust-node-exporter:latest \
     --endpoint http://127.0.0.1:4317 --interval 30 --collectors all
   ```
