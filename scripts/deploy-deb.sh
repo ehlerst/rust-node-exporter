@@ -164,8 +164,8 @@ if [ \"${PURGE_OLD}\" = \"1\" ] && dpkg -s prometheus-node-exporter >/dev/null 2
 fi
 dpkg -i '${remote_deb}'
 rm -f '${remote_deb}'
-sed -i 's|--endpoint [^ \\\\]*|--endpoint ${ENDPOINT}|' /etc/systemd/system/rust-node-exporter.service
-sed -i 's|--interval [^ \\\\]*|--interval ${INTERVAL}|' /etc/systemd/system/rust-node-exporter.service
+mkdir -p /etc/systemd/system/rust-node-exporter.service.d
+printf '%s\n' '[Service]' 'ExecStart=' 'ExecStart=/usr/bin/rust-node-exporter --endpoint ${ENDPOINT} --interval ${INTERVAL} --collectors all' > /etc/systemd/system/rust-node-exporter.service.d/override.conf
 systemctl daemon-reload
 systemctl enable --now rust-node-exporter.service
 sleep 1

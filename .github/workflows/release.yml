@@ -91,11 +91,11 @@ jobs:
 
           DEB_ROOT="deb-root"
           mkdir -p "$DEB_ROOT/DEBIAN"
-          mkdir -p "$DEB_ROOT/usr/local/bin"
-          mkdir -p "$DEB_ROOT/etc/systemd/system"
+          mkdir -p "$DEB_ROOT/usr/bin"
+          mkdir -p "$DEB_ROOT/usr/lib/systemd/system"
 
-          cp "target/${{ matrix.target }}/release/$BINARY_NAME" "$DEB_ROOT/usr/local/bin/"
-          cp "systemd/rust-node-exporter.service" "$DEB_ROOT/etc/systemd/system/"
+          cp "target/${{ matrix.target }}/release/$BINARY_NAME" "$DEB_ROOT/usr/bin/"
+          cp "systemd/rust-node-exporter.service" "$DEB_ROOT/usr/lib/systemd/system/"
 
           MAINTAINER="${GITHUB_ACTOR} <${GITHUB_ACTOR}@users.noreply.github.com>"
           sed -e "s|@VERSION@|$VERSION|g" \
@@ -104,7 +104,9 @@ jobs:
               -e "s|@REPOSITORY@|${GITHUB_REPOSITORY}|g" \
               "packaging/deb/control.in" > "$DEB_ROOT/DEBIAN/control"
 
-          cp "packaging/deb/conffiles" "$DEB_ROOT/DEBIAN/conffiles"
+          if [ -s "packaging/deb/conffiles" ]; then
+            cp "packaging/deb/conffiles" "$DEB_ROOT/DEBIAN/conffiles"
+          fi
           cp "packaging/deb/postinst" "$DEB_ROOT/DEBIAN/postinst"
           chmod 755 "$DEB_ROOT/DEBIAN/postinst"
           cp "packaging/deb/prerm" "$DEB_ROOT/DEBIAN/prerm"

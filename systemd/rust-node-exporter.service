@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 # Adjust flags to taste (see README.md). KillSignal=SIGINT triggers the
 # final scrape + export flush defined in SPEC.md §5 before a clean exit.
-ExecStart=/usr/local/bin/rust-node-exporter \
+ExecStart=/usr/bin/rust-node-exporter \
     --endpoint http://localhost:4317 \
     --interval 30 \
     --collectors all
