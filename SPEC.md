@@ -110,7 +110,7 @@ OPTIONS:
                                       netdev, diskstats, filesystem, hwmon,
                                       netstat, sockstat, kernel_stat, timex,
                                       pressure, filefd, entropy, cpufreq,
-                                      thermal_zone
+                                      thermal_zone, zfs
                              Opt-in only (not in 'all'): smart
       --smart-interval <SECS>
                              Seconds between smartctl invocations [default: 600]
@@ -272,6 +272,18 @@ where defined, with conservative fallbacks for Linux-specific metrics not yet st
 | `system.disk.smart.reallocated_sectors` | Gauge | {sectors} | `smartctl -a -n standby` | Reallocated sector count; attribute `device` |
 | `system.disk.smart.pending_sectors` | Gauge | {sectors} | `smartctl -a -n standby` | Pending sector count; attribute `device` |
 | `system.disk.smart.uncorrectable_errors` | Gauge | {errors} | `smartctl -a -n standby` | Uncorrectable sector errors; attribute `device` |
+
+### ZFS (OpenZFS kstat)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.zfs.arc.size` | Gauge | By | `/proc/spl/kstat/zfs/arcstats` | ARC size; attribute `state` ∈ {size,c_max} |
+| `system.zfs.arc.hits` | Sum (cumulative) | {hits} | `/proc/spl/kstat/zfs/arcstats` | ARC hit count (field `hits`) |
+| `system.zfs.arc.misses` | Sum (cumulative) | {misses} | `/proc/spl/kstat/zfs/arcstats` | ARC miss count (field `miss`) |
+| `system.zfs.pool.io` | Sum (cumulative) | By | `/proc/spl/kstat/zfs/<pool>/io` | Pool bytes read/written (`nread`/`nwritten`); attributes `pool`, `direction` ∈ {read,write} |
+| `system.zfs.pool.operations` | Sum (cumulative) | {operations} | `/proc/spl/kstat/zfs/<pool>/io` | Pool read/write operations (`reads`/`writes`); attributes `pool`, `direction` ∈ {read,write} |
+| `system.zfs.pool.state` | Gauge | 1 | `/proc/spl/kstat/zfs/<pool>/state` | Pool state (value 1); attributes `pool`, `state` (e.g. `ONLINE`, `DEGRADED`) |
+
+The collector is a graceful no-op when `/proc/spl/kstat/zfs` is absent (ZFS not loaded).
 
 ---
 

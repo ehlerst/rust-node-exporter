@@ -26,7 +26,7 @@ struct Cli {
     #[arg(long = "service-name")]
     service_name: Option<String>,
 
-    /// Comma-separated list of collectors: btrfs,cpu,loadavg,uptime,meminfo,vmstat,netdev,diskstats,filesystem,hwmon,netstat,sockstat,kernel_stat,timex,pressure,filefd,entropy,cpufreq,thermal_zone (plus opt-in: smart)
+    /// Comma-separated list of collectors: btrfs,cpu,loadavg,uptime,meminfo,vmstat,netdev,diskstats,filesystem,hwmon,netstat,sockstat,kernel_stat,timex,pressure,filefd,entropy,cpufreq,thermal_zone,zfs (plus opt-in: smart)
     #[arg(long, default_value = "all")]
     collectors: String,
 
