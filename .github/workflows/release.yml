@@ -93,36 +93,17 @@ jobs:
           cp "target/${{ matrix.target }}/release/$BINARY_NAME" "$DEB_ROOT/usr/local/bin/"
           cp "systemd/rust-node-exporter.service" "$DEB_ROOT/etc/systemd/system/"
 
-          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
-          Package: $DEB_PACKAGE
-          Version: $VERSION
-          Architecture: ${{ matrix.arch }}
-          Maintainer: ${GITHUB_ACTOR} <${GITHUB_ACTOR}@users.noreply.github.com>
-          Description: Minimal OTLP/gRPC-only Linux node exporter
-          Depends: systemd
-          Section: utils
-          Priority: optional
-          Homepage: https://github.com/${GITHUB_REPOSITORY}
-          EOF
+          MAINTAINER="${GITHUB_ACTOR} <${GITHUB_ACTOR}@users.noreply.github.com>"
+          sed -e "s|@VERSION@|$VERSION|g" \
+              -e "s|@ARCH@|${{ matrix.arch }}|g" \
+              -e "s|@MAINTAINER@|$MAINTAINER|g" \
+              -e "s|@REPOSITORY@|${GITHUB_REPOSITORY}|g" \
+              "packaging/deb/control.in" > "$DEB_ROOT/DEBIAN/control"
 
-          echo "/etc/systemd/system/rust-node-exporter.service" > "$DEB_ROOT/DEBIAN/conffiles"
-
-          cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
-          #!/bin/sh
-          set -e
-          systemctl daemon-reload || true
-          systemctl enable rust-node-exporter.service || true
-          exit 0
-          EOF
+          cp "packaging/deb/conffiles" "$DEB_ROOT/DEBIAN/conffiles"
+          cp "packaging/deb/postinst" "$DEB_ROOT/DEBIAN/postinst"
           chmod 755 "$DEB_ROOT/DEBIAN/postinst"
-
-          cat > "$DEB_ROOT/DEBIAN/prerm" <<'EOF'
-          #!/bin/sh
-          set -e
-          systemctl stop rust-node-exporter.service 2>/dev/null || true
-          systemctl disable rust-node-exporter.service 2>/dev/null || true
-          exit 0
-          EOF
+          cp "packaging/deb/prerm" "$DEB_ROOT/DEBIAN/prerm"
           chmod 755 "$DEB_ROOT/DEBIAN/prerm"
 
           DEB_FILE="${DEB_PACKAGE}_${VERSION}_${{ matrix.deb_suffix }}.deb"

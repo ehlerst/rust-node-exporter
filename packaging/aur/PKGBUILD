@@ -1,0 +1,49 @@
+# AUR package for rust-node-exporter (binary-only, -bin style).
+#
+# Pulls the prebuilt release tarball from GitHub Releases and the systemd
+# unit from the v${pkgver} tag of the source repository. AUR builds natively,
+# so ${arch} in the source URL selects the matching release asset.
+
+pkgname=rust-node-exporter-bin
+_pkgname=rust-node-exporter
+pkgver=0.2.2
+pkgrel=1
+pkgdesc="Minimal OTLP/gRPC-only Linux node exporter"
+arch=('x86_64' 'aarch64')
+url="https://github.com/ehlerst/rust-node-exporter"
+depends=('systemd')
+source=(
+    "${_pkgname}-v${pkgver}-${arch}-unknown-linux-gnu.tar.gz::https://github.com/ehlerst/rust-node-exporter/releases/download/v${pkgver}/${_pkgname}-v${pkgver}-${arch}-unknown-linux-gnu.tar.gz"
+    "rust-node-exporter.service::https://raw.githubusercontent.com/ehlerst/rust-node-exporter/v${pkgver}/systemd/rust-node-exporter.service"
+)
+install="${pkgname}.install"
+
+# Hashes taken from the official v0.2.2 GitHub Release .sha256 files
+# (https://github.com/ehlerst/rust-node-exporter/releases/tag/v0.2.2).
+# Only the hash for the currently building architecture is valid for
+# source element 1; pick it based on ${arch}.
+case "${arch}" in
+    x86_64)
+        _tarball_hash='10e13c65e4b119eceeb82798b02362d74e150d3a8d86d78f5c806cbcbc69d75d'
+        ;;
+    aarch64)
+        _tarball_hash='2cc116e19056986777a388bba3a98e6df9bb9540e0ba79607a8e2fd3e5ec275f'
+        ;;
+    *)
+        echo "Unsupported arch: ${arch}" >&2
+        exit 1
+        ;;
+esac
+sha256sums=("${_tarball_hash}" '9e361721c4ec5574de84be263c18bde6e2043b4dd8db99f29947fd8dc203a5c5')
+
+package() {
+    # The release tarball contains only the stripped binary at its root.
+    install -Dm755 "${srcdir}/${_pkgname}" "${pkgdir}/usr/bin/${_pkgname}"
+
+    # The upstream unit runs /usr/local/bin/rust-node-exporter; this package
+    # installs the binary into /usr/bin, so patch ExecStart accordingly.
+    install -Dm644 /dev/null "${pkgdir}/usr/lib/systemd/system/${_pkgname}.service"
+    sed 's|ExecStart=/usr/local/bin/rust-node-exporter|ExecStart=/usr/bin/rust-node-exporter|' \
+        "${srcdir}/rust-node-exporter.service" \
+        > "${pkgdir}/usr/lib/systemd/system/${_pkgname}.service"
+}

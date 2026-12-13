@@ -1,0 +1,23 @@
+post_install() {
+    echo ">> rust-node-exporter: reloading systemd units and enabling service..."
+    systemctl daemon-reload || true
+    systemctl enable rust-node-exporter.service || true
+}
+
+post_upgrade() {
+    local oldver=$1
+    local newver=$2
+    echo ">> rust-node-exporter: upgrading ${oldver} -> ${newver}, reloading systemd units..."
+    systemctl daemon-reload || true
+    systemctl enable rust-node-exporter.service || true
+    if systemctl is-active --quiet rust-node-exporter.service; then
+        echo ">> rust-node-exporter: restarting service..."
+        systemctl restart rust-node-exporter.service || true
+    fi
+}
+
+pre_remove() {
+    echo ">> rust-node-exporter: stopping and disabling service..."
+    systemctl stop rust-node-exporter.service 2>/dev/null || true
+    systemctl disable rust-node-exporter.service 2>/dev/null || true
+}
