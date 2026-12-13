@@ -30,6 +30,7 @@ impl CpuTimes {
 /// Stateful CPU collector that computes utilization from deltas between scrapes.
 pub struct CpuCollector {
     prev: HashMap<String, CpuTimes>,
+    user_hz: f64,
 }
 
 impl Default for CpuCollector {
@@ -40,19 +41,27 @@ impl Default for CpuCollector {
 
 impl CpuCollector {
     pub fn new() -> Self {
+        let raw = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let user_hz = if raw > 0 { raw as f64 } else { 100.0 };
         Self {
             prev: HashMap::new(),
+            user_hz,
         }
     }
 
     /// Collect CPU metrics from /proc/stat and /proc/cpuinfo.
     pub fn collect(&mut self, batch: &mut MetricBatch) {
         let content = super::read_proc("/proc/stat");
-        self.collect_from(&content, batch);
+        self.collect_from_with_hz(&content, self.user_hz, batch);
         self.collect_cpu_count(batch);
     }
 
+    #[allow(dead_code)]
     fn collect_from(&mut self, content: &str, batch: &mut MetricBatch) {
+        self.collect_from_with_hz(content, self.user_hz, batch);
+    }
+
+    fn collect_from_with_hz(&mut self, content: &str, user_hz: f64, batch: &mut MetricBatch) {
         let snapshot = parse_cpu_times(content);
         let ctx_switches = parse_field(content, "ctxt");
         let interrupts = parse_field(content, "intr");
@@ -60,7 +69,7 @@ impl CpuCollector {
         let procs_running = parse_field(content, "procs_running");
         let procs_blocked = parse_field(content, "procs_blocked");
 
-        // Emit CPU time counters (cumulative)
+        // Emit CPU time counters (cumulative), converted from jiffies to seconds.
         let mut time_points: Vec<DataPoint> = Vec::with_capacity(snapshot.len() * 8);
         for (cpu_name, times) in &snapshot {
             for (state, value) in [
@@ -74,7 +83,7 @@ impl CpuCollector {
                 ("steal", times.steal),
             ] {
                 time_points.push(DataPoint {
-                    value: value as f64,
+                    value: value as f64 / user_hz,
                     attrs: vec![("cpu", cpu_name.clone()), ("state", state.into())],
                 });
             }
@@ -345,8 +354,9 @@ cpu cores	: 4
     fn test_collect_cpu_from_fixture() {
         let mut cpu = CpuCollector::new();
         let mut batch = MetricBatch::new("test".into());
+        let user_hz = 100.0;
 
-        cpu.collect_from(FIXTURE_STAT, &mut batch);
+        cpu.collect_from_with_hz(FIXTURE_STAT, user_hz, &mut batch);
 
         let req = batch.build_request();
         let metrics = &req.resource_metrics[0].scope_metrics[0].metrics;
@@ -364,6 +374,50 @@ cpu cores	: 4
             &time_metric.data
         {
             assert_eq!(sum.data_points.len(), 24);
+
+            // Verify exact seconds conversion: aggregate cpu.user = 4705 jiffies / 100 = 47.05 s
+            let cpu_user = sum
+                .data_points
+                .iter()
+                .find(|dp| {
+                    dp.attributes.iter().any(|a| a.key == "cpu" && a.value.as_ref().is_some_and(|v| matches!(&v.value, Some(crate::proto::opentelemetry::proto::common::v1::any_value::Value::StringValue(s)) if s == "cpu")))
+                        && dp.attributes.iter().any(|a| a.key == "state" && a.value.as_ref().is_some_and(|v| matches!(&v.value, Some(crate::proto::opentelemetry::proto::common::v1::any_value::Value::StringValue(s)) if s == "user")))
+                })
+                .expect("cpu user time point");
+            if let Some(
+                crate::proto::opentelemetry::proto::metrics::v1::number_data_point::Value::AsDouble(
+                    v,
+                ),
+            ) = cpu_user.value
+            {
+                assert!((v - 47.05).abs() < 0.001, "expected 47.05 s, got {}", v);
+            } else {
+                panic!("expected AsDouble");
+            }
+
+            // Verify cpu0.idle = 6023456 jiffies / 100 = 60234.56 s
+            let cpu0_idle = sum
+                .data_points
+                .iter()
+                .find(|dp| {
+                    dp.attributes.iter().any(|a| a.key == "cpu" && a.value.as_ref().is_some_and(|v| matches!(&v.value, Some(crate::proto::opentelemetry::proto::common::v1::any_value::Value::StringValue(s)) if s == "cpu0")))
+                        && dp.attributes.iter().any(|a| a.key == "state" && a.value.as_ref().is_some_and(|v| matches!(&v.value, Some(crate::proto::opentelemetry::proto::common::v1::any_value::Value::StringValue(s)) if s == "idle")))
+                })
+                .expect("cpu0 idle time point");
+            if let Some(
+                crate::proto::opentelemetry::proto::metrics::v1::number_data_point::Value::AsDouble(
+                    v,
+                ),
+            ) = cpu0_idle.value
+            {
+                assert!(
+                    (v - 60234.56).abs() < 0.01,
+                    "expected 60234.56 s, got {}",
+                    v
+                );
+            } else {
+                panic!("expected AsDouble");
+            }
         } else {
             panic!("expected Sum");
         }
@@ -386,9 +440,10 @@ cpu cores	: 4
     fn test_collect_cpu_utilization_delta() {
         let mut cpu = CpuCollector::new();
         let mut batch = MetricBatch::new("test".into());
+        let user_hz = 100.0;
 
         // First scrape
-        cpu.collect_from(FIXTURE_STAT, &mut batch);
+        cpu.collect_from_with_hz(FIXTURE_STAT, user_hz, &mut batch);
         let req1 = batch.build_request();
         let util1 = find_utilization(&req1);
         // First scrape: utilization should be 0 (no delta available)
@@ -406,18 +461,25 @@ processes 123457
 procs_running 1
 procs_blocked 0
 ";
-        cpu.collect_from(fixture2, &mut batch);
+        cpu.collect_from_with_hz(fixture2, user_hz, &mut batch);
         let req2 = batch.build_request();
         let util2 = find_utilization(&req2);
-        // Second scrape: should have non-zero utilization for cpu (aggregate)
-        // cpu total delta: (4805+3521+12045700+895+240) - (4705+3421+12045678+890+234) ≈ 100+100+22+5+6 = 233
+
+        // Utilization is a ratio of deltas and is unaffected by USER_HZ division.
+        // cpu total delta: (4805+3521+12045700+895+240) - (4705+3421+12045678+890+234) = 233
         // cpu idle delta: 12045700 - 12045678 = 22
-        // utilization ≈ (233-22)/233 ≈ 0.906
-        // But for cpu0: user went from 234 to 334 (+100), idle 6023456 to 6023460 (+4) => util ≈ (104-4)/104 ≈ 0.962
+        // utilization = (233-22)/233 ≈ 0.905579...
         assert!(
             util2.iter().any(|&v| v > 0.0),
             "expected some non-zero utilization"
         );
+
+        // Verify specific utilization values
+        let total_util = util2
+            .iter()
+            .find(|v| (**v - 0.905579).abs() < 0.01)
+            .expect("expected ~0.906 utilization for cpu total");
+        assert!((total_util - 0.905579).abs() < 0.01);
     }
 
     fn find_utilization(
