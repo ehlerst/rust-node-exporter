@@ -102,7 +102,7 @@ rust-node-exporter [OPTIONS]
 
 OPTIONS:
   -e, --endpoint <URL>       OTLP/gRPC collector endpoint [default: http://localhost:4317]
-  -i, --interval <SECS>      Collection interval in seconds [default: 15]
+  -i, --interval <SECS>      Collection interval in seconds [default: 30]
       --timeout <SECS>       Per-collection timeout in seconds [default: 10]
       --service-name <NAME>  service.name resource attribute [default: hostname]
       --collectors <LIST>    Comma-separated collector list [default: all]

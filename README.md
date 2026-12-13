@@ -34,7 +34,7 @@ Usage: rust-node-exporter [OPTIONS]
 
 Options:
   -e, --endpoint <ENDPOINT>          OTLP/gRPC collector endpoint [default: http://localhost:4317]
-  -i, --interval <INTERVAL>          Collection interval in seconds [default: 15]
+  -i, --interval <INTERVAL>          Collection interval in seconds [default: 30]
       --timeout <TIMEOUT>            Per-collection timeout in seconds [default: 10]
       --service-name <SERVICE_NAME>  service.name resource attribute (defaults to hostname)
       --collectors <COLLECTORS>      Comma-separated list of collectors: cpu,loadavg,uptime,meminfo,vmstat,netdev,diskstats,filesystem,hwmon [default: all]

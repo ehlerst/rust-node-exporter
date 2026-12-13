@@ -9,7 +9,7 @@ Type=simple
 # final scrape + export flush defined in SPEC.md §5 before a clean exit.
 ExecStart=/usr/local/bin/rust-node-exporter \
     --endpoint http://localhost:4317 \
-    --interval 15 \
+    --interval 30 \
     --collectors all
 KillSignal=SIGINT
 TimeoutStopSec=30

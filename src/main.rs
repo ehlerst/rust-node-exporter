@@ -15,7 +15,7 @@ struct Cli {
     endpoint: String,
 
     /// Collection interval in seconds
-    #[arg(short = 'i', long, default_value = "15")]
+    #[arg(short = 'i', long, default_value = "30")]
     interval: u64,
 
     /// Per-collection timeout in seconds

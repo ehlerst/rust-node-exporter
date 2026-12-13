@@ -216,7 +216,7 @@
 
 OPTIONS:
   -e, --endpoint &lt;URL&gt;       OTLP/gRPC collector endpoint [default: http://localhost:4317]
-  -i, --interval &lt;SECS&gt;      Collection interval in seconds [default: 15]
+  -i, --interval &lt;SECS&gt;      Collection interval in seconds [default: 30]
       --timeout &lt;SECS&gt;       Per-collection timeout in seconds [default: 10]
       --service-name &lt;NAME&gt;  service.name resource attribute (defaults to hostname)
       --collectors &lt;LIST&gt;    Comma-separated collector list [default: all]
@@ -237,7 +237,7 @@ Wants=network-online.target
 Type=simple
 ExecStart=/usr/local/bin/rust-node-exporter \
     --endpoint http://localhost:4317 \
-    --interval 15 \
+    --interval 30 \
     --collectors all
 KillSignal=SIGINT
 TimeoutStopSec=30
@@ -310,7 +310,7 @@ cd rust-node-exporter
 # → target/release/rust-node-exporter</code></pre>
 
   <h3>Run</h3>
-  <pre class="code-block"><code># Default: push to localhost:4317 every 15s
+  <pre class="code-block"><code># Default: push to localhost:4317 every 30s
 ./target/release/rust-node-exporter
 
 # Custom endpoint and collectors
