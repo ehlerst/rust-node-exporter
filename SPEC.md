@@ -107,7 +107,8 @@ OPTIONS:
       --service-name <NAME>  service.name resource attribute [default: hostname]
       --collectors <LIST>    Comma-separated collector list [default: all]
                              Options: cpu, loadavg, uptime, meminfo, vmstat,
-                                      netdev, diskstats, filesystem, hwmon
+                                      netdev, diskstats, filesystem, hwmon,
+                                      netstat, sockstat
   -h, --help                 Print help
   -V, --version              Print version
 ```
@@ -169,6 +170,17 @@ where defined, with conservative fallbacks for Linux-specific metrics not yet st
 | `system.disk.operations` | Sum (delta) | {ops} | `/proc/diskstats` | I/O ops; attribute `device`, `direction` |
 | `system.disk.io_time` | Sum (delta) | ms | `/proc/diskstats` | Time spent on I/O; attribute `device` |
 | `system.disk.pending_operations` | Gauge | {ops} | `/proc/diskstats` | In-flight I/O; attribute `device` |
+
+### Network Sockets (sockstat / sockstat6)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.network.sockets` | Gauge | {sockets} | `/proc/net/sockstat`, `/proc/net/sockstat6` | Socket counts; attribute `protocol` ∈ {all,tcp,udp,tcp6,udp6}, `state` ∈ {used,inuse,orphan,tw,alloc,mem} |
+
+### Network SNMP (netstat)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.network.tcp` | Sum (delta) | {packets} | `/proc/net/snmp` | TCP stats; attribute `protocol`=`tcp`, `state` ∈ {active_opens,passive_opens,attempt_fails,estab_resets,curr_estab,in_segs,out_segs,retrans_segs,in_errs,out_rsts} |
+| `system.network.udp` | Sum (delta) | {packets} | `/proc/net/snmp` | UDP stats; attribute `protocol`=`udp`, `state` ∈ {in_datagrams,no_ports,in_errors,out_datagrams} |
 
 ### Filesystem (statvfs)
 | Metric | Type | Unit | `/proc` source | Notes |
