@@ -98,8 +98,9 @@ process exits non-zero.
 
 ## Benchmarks
 
-Measured on x86-64 Linux (`kminiserv`), `~/.cargo/bin/cargo build --release`
-(cargo 1.100.0), all 18 collectors pushing to `http://otlp.k.net:4317`:
+Measured on x86-64 Linux (AMD Ryzen 7 5800H, 16 threads, 28 GiB RAM),
+`cargo build --release` (cargo 1.100.0), all 18 collectors pushing to
+`http://127.0.0.1:4317`:
 
 | Metric | Value |
 |---|---|
