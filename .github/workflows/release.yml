@@ -161,8 +161,7 @@ jobs:
         if: ${{ matrix.rpm_suffix != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.deb_suffix }}
-          if-exists: append
+          name: release-rpm-${{ matrix.rpm_suffix }}
           if-no-files-found: error
           path: |
             ${{ env.BINARY_NAME }}-*.${{ matrix.rpm_suffix }}.rpm
