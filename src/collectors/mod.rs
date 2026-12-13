@@ -20,6 +20,7 @@ mod sockstat;
 mod thermal_zone;
 mod timex;
 mod vmstat;
+mod zfs;
 
 pub use cpu::CpuCollector;
 pub use smart::SmartCollector;
@@ -45,6 +46,7 @@ pub const ALL_COLLECTORS: &[&str] = &[
     "entropy",
     "cpufreq",
     "thermal_zone",
+    "zfs",
 ];
 
 /// Parse a comma-separated collector list. Returns "all" expanded.
@@ -138,6 +140,9 @@ pub fn collect(
     }
     if enabled.contains("smart") {
         smart.collect(batch);
+    }
+    if enabled.contains("zfs") {
+        zfs::collect(batch);
     }
 }
 
