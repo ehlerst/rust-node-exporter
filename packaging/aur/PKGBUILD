@@ -6,7 +6,7 @@
 
 pkgname=rust-node-exporter-bin
 _pkgname=rust-node-exporter
-pkgver=0.2.2
+pkgver=0.2.3
 pkgrel=1
 pkgdesc="Minimal OTLP/gRPC-only Linux node exporter"
 arch=('x86_64' 'aarch64')
@@ -18,23 +18,23 @@ source=(
 )
 install="${pkgname}.install"
 
-# Hashes taken from the official v0.2.2 GitHub Release .sha256 files
-# (https://github.com/ehlerst/rust-node-exporter/releases/tag/v0.2.2).
+# Hashes taken from the official v0.2.3 GitHub Release .sha256 files
+# (https://github.com/ehlerst/rust-node-exporter/releases/tag/v0.2.3).
 # Only the hash for the currently building architecture is valid for
 # source element 1; pick it based on ${arch}.
 case "${arch}" in
     x86_64)
-        _tarball_hash='10e13c65e4b119eceeb82798b02362d74e150d3a8d86d78f5c806cbcbc69d75d'
+        _tarball_hash='8a50b7db6827e4286cf5dd4e3257ad7df4c82191375cb0cdce41a5be611ad1a4'
         ;;
     aarch64)
-        _tarball_hash='2cc116e19056986777a388bba3a98e6df9bb9540e0ba79607a8e2fd3e5ec275f'
+        _tarball_hash='48a48e48cc5c466dffaa0245be18203218d9318f0ddab878f5d5e47afb2b8eab'
         ;;
     *)
         echo "Unsupported arch: ${arch}" >&2
         exit 1
         ;;
 esac
-sha256sums=("${_tarball_hash}" '9e361721c4ec5574de84be263c18bde6e2043b4dd8db99f29947fd8dc203a5c5')
+sha256sums=("${_tarball_hash}" 'c2ccc6bc51aa533eb1f133adeb10d25064931d2376c120d6cf659b0d99f18348')
 
 package() {
     # The release tarball contains only the stripped binary at its root.
