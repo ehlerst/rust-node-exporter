@@ -1,6 +1,7 @@
 use crate::metrics::MetricBatch;
 use std::collections::HashSet;
 
+mod btrfs;
 mod cpu;
 mod cpufreq;
 mod diskstats;
@@ -23,6 +24,7 @@ pub use cpu::CpuCollector;
 
 /// All known collector names.
 pub const ALL_COLLECTORS: &[&str] = &[
+    "btrfs",
     "cpu",
     "loadavg",
     "uptime",
@@ -86,6 +88,9 @@ pub fn collect(
     }
     if enabled.contains("filesystem") {
         filesystem::collect(batch, exclude_mounts);
+    }
+    if enabled.contains("btrfs") {
+        btrfs::collect(batch);
     }
     if enabled.contains("hwmon") {
         hwmon::collect(batch);
