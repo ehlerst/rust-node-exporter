@@ -1,5 +1,7 @@
 # rust-node-exporter
 
+**[Documentation & Benchmarks →](https://ehlerst.github.io/rust-node-exporter/)**
+
 A minimal, maximum-efficiency Linux node exporter that pushes metrics
 **only** via OTLP/gRPC. No Prometheus HTTP server, no text-format scrape
 endpoint, no OTel SDK — just vendored OTLP protobuf types plus a tonic
