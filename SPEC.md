@@ -108,7 +108,7 @@ OPTIONS:
       --collectors <LIST>    Comma-separated collector list [default: all]
                              Options: cpu, loadavg, uptime, meminfo, vmstat,
                                       netdev, diskstats, filesystem, hwmon,
-                                      netstat, sockstat
+                                      netstat, sockstat, kernel_stat, timex
   -h, --help                 Print help
   -V, --version              Print version
 ```
@@ -181,6 +181,25 @@ where defined, with conservative fallbacks for Linux-specific metrics not yet st
 |---|---|---|---|---|
 | `system.network.tcp` | Sum (delta) | {packets} | `/proc/net/snmp` | TCP stats; attribute `protocol`=`tcp`, `state` ∈ {active_opens,passive_opens,attempt_fails,estab_resets,curr_estab,in_segs,out_segs,retrans_segs,in_errs,out_rsts} |
 | `system.network.udp` | Sum (delta) | {packets} | `/proc/net/snmp` | UDP stats; attribute `protocol`=`udp`, `state` ∈ {in_datagrams,no_ports,in_errors,out_datagrams} |
+
+### Clock / NTP (adjtimex)
+| Metric | Type | Unit | Source | Notes |
+|---|---|---|---|---|
+| `system.clock.offset` | Gauge | s | `adjtimex(2)` | Time offset between local and reference clock |
+| `system.clock.max_error` | Gauge | s | `adjtimex(2)` | Maximum clock error |
+| `system.clock.estimated_error` | Gauge | s | `adjtimex(2)` | Estimated clock error |
+| `system.clock.frequency_offset` | Gauge | ppm | `adjtimex(2)` | Clock frequency offset |
+| `system.clock.status` | Gauge | 1 | `adjtimex(2)` | 1 if synchronized, 0 otherwise |
+
+### Kernel Statistics (/proc/stat)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.cpu.context_switches` | Sum (delta) | {switches} | `/proc/stat` | Total context switches |
+| `system.cpu.interrupts` | Sum (delta) | {interrupts} | `/proc/stat` | Total interrupts serviced |
+| `system.boot_time` | Gauge | s | `/proc/stat` | Boot time as Unix epoch seconds |
+| `system.processes.created` | Sum (delta) | {processes} | `/proc/stat` | Processes created since boot |
+| `system.processes.running` | Gauge | {processes} | `/proc/stat` | Currently runnable processes |
+| `system.processes.blocked` | Gauge | {processes} | `/proc/stat` | Currently blocked processes |
 
 ### Filesystem (statvfs)
 | Metric | Type | Unit | `/proc` source | Notes |
