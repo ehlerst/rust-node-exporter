@@ -139,10 +139,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.deb_suffix }}
+          if-no-files-found: error
           path: |
-            ${DEB_PACKAGE}_*_${{ matrix.deb_suffix }}.deb
-            ${BINARY_NAME}-*-${{ matrix.target }}.tar.gz
-            ${BINARY_NAME}-*-${{ matrix.target }}.tar.gz.sha256
+            ${{ env.DEB_PACKAGE }}_*_${{ matrix.deb_suffix }}.deb
+            ${{ env.BINARY_NAME }}-*-${{ matrix.target }}.tar.gz
+            ${{ env.BINARY_NAME }}-*-${{ matrix.target }}.tar.gz.sha256
 
   release:
     runs-on: ubuntu-latest
