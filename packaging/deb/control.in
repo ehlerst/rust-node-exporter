@@ -1,0 +1,9 @@
+Package: rust-node-exporter
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: @MAINTAINER@
+Description: Minimal OTLP/gRPC-only Linux node exporter
+Depends: systemd
+Section: utils
+Priority: optional
+Homepage: https://github.com/@REPOSITORY@
