@@ -15,7 +15,7 @@ pub fn collect(batch: &mut MetricBatch) {
 
 /// Walk a kstat-zfs root directory. `root` is expected to contain a
 /// top-level `arcstats` file plus one subdirectory per pool, each with
-/// optional `io` and `state` files.
+/// optional `iostats` (modern OpenZFS) or `io` (legacy) and `state` files.
 ///
 /// Exposed as `pub(crate)` so unit tests can point it at a fixture tree
 /// under a temporary directory instead of the live system.
@@ -46,9 +46,21 @@ pub(crate) fn collect_from(root: &Path, batch: &mut MetricBatch) {
             None => continue,
         };
 
-        let io_file = dir.join("io");
-        if io_file.is_file() {
-            parse_pool_io(&read_file(&io_file), &pool, &mut io_points, &mut op_points);
+        // Modern OpenZFS uses <pool>/iostats (3-column name type data).
+        // Fall back to legacy <pool>/io (4-column value name type mtime) if absent.
+        let iostats_file = dir.join("iostats");
+        if iostats_file.is_file() {
+            parse_pool_iostats(
+                &read_file(&iostats_file),
+                &pool,
+                &mut io_points,
+                &mut op_points,
+            );
+        } else {
+            let io_file = dir.join("io");
+            if io_file.is_file() {
+                parse_pool_io(&read_file(&io_file), &pool, &mut io_points, &mut op_points);
+            }
         }
 
         let state_file = dir.join("state");
@@ -87,32 +99,39 @@ pub(crate) fn collect_from(root: &Path, batch: &mut MetricBatch) {
 /// Parse the content of /proc/spl/kstat/zfs/arcstats and record ARC
 /// metrics into `batch`.
 ///
-/// SPL kstat proc files put the value first: four-column lines
-/// `value name type mtime` (the value is right-justified before the
-/// name). We track `size` and `c_max` (gauge `system.zfs.arc.size` with
-/// attribute `state` ∈ {size,c_max}) and `hits`/`miss` (cumulative
-/// counters `system.zfs.arc.hits` / `system.zfs.arc.misses`; the
-/// on-disk field is spelled `miss`).
+/// Real Linux OpenZFS uses a 3-column `name type data` format with two
+/// header lines (a numeric metadata line followed by `name type data`).
+/// We skip the header lines, then match `size`, `c_max` (gauge
+/// `system.zfs.arc.size` with attribute `state` ∈ {size,c_max}) and
+/// `hits`, `misses` (cumulative counters `system.zfs.arc.hits` /
+/// `system.zfs.arc.misses`). The on-disk field is spelled `misses` on
+/// modern OpenZFS; `miss` is accepted as a compatibility alias.
 pub(crate) fn parse_arcstats(content: &str, batch: &mut MetricBatch) {
-    let mut size: Option<i64> = None;
-    let mut c_max: Option<i64> = None;
-    let mut hits: Option<i64> = None;
-    let mut miss: Option<i64> = None;
+    let mut size: Option<u64> = None;
+    let mut c_max: Option<u64> = None;
+    let mut hits: Option<u64> = None;
+    let mut misses: Option<u64> = None;
 
-    for line in content.lines() {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        if fields.len() < 2 {
+    for (line_num, line) in content.lines().enumerate() {
+        // Skip the two header lines (numeric metadata + "name type data").
+        if line_num < 2 {
             continue;
         }
-        let value = match fields[0].parse::<i64>() {
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        // 3-column format: name type data
+        let value: u64 = match fields[2].parse() {
             Ok(v) => v,
             Err(_) => continue,
         };
-        match fields[1] {
+        match fields[0] {
             "size" => size = Some(value),
             "c_max" => c_max = Some(value),
             "hits" => hits = Some(value),
-            "miss" => miss = Some(value),
+            // Modern OpenZFS spells it "misses"; accept "miss" as alias.
+            "misses" | "miss" => misses = Some(value),
             _ => {}
         }
     }
@@ -144,7 +163,7 @@ pub(crate) fn parse_arcstats(content: &str, batch: &mut MetricBatch) {
             }],
         );
     }
-    if let Some(v) = miss {
+    if let Some(v) = misses {
         batch.add_counter(
             "system.zfs.arc.misses",
             "ZFS ARC misses",
@@ -157,10 +176,94 @@ pub(crate) fn parse_arcstats(content: &str, batch: &mut MetricBatch) {
     }
 }
 
-/// Parse the content of /proc/spl/kstat/zfs/<pool>/io and append per-pool
-/// I/O byte and operation points. SPL kstat proc lines are
-/// `value name type mtime` (value first); we track `reads`, `writes`,
-/// `nread`, and `nwritten`.
+/// Parse the content of /proc/spl/kstat/zfs/<pool>/iostats (modern
+/// OpenZFS 3-column `name type data` format) and append per-pool I/O
+/// byte and operation points.
+///
+/// ARC and direct I/O counters are summed together:
+///   read bytes  = arc_read_bytes  + direct_read_bytes
+///   write bytes = arc_write_bytes + direct_write_bytes
+///   read ops    = arc_read_count  + direct_read_count
+///   write ops   = arc_write_count + direct_write_count
+pub(crate) fn parse_pool_iostats(
+    content: &str,
+    pool: &str,
+    io_points: &mut Vec<DataPoint>,
+    op_points: &mut Vec<DataPoint>,
+) {
+    let mut arc_read_count: Option<u64> = None;
+    let mut arc_read_bytes: Option<u64> = None;
+    let mut arc_write_count: Option<u64> = None;
+    let mut arc_write_bytes: Option<u64> = None;
+    let mut direct_read_count: Option<u64> = None;
+    let mut direct_read_bytes: Option<u64> = None;
+    let mut direct_write_count: Option<u64> = None;
+    let mut direct_write_bytes: Option<u64> = None;
+
+    for (line_num, line) in content.lines().enumerate() {
+        // Skip the two header lines (numeric metadata + "name type data").
+        if line_num < 2 {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        let value: u64 = match fields[2].parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        match fields[0] {
+            "arc_read_count" => arc_read_count = Some(value),
+            "arc_read_bytes" => arc_read_bytes = Some(value),
+            "arc_write_count" => arc_write_count = Some(value),
+            "arc_write_bytes" => arc_write_bytes = Some(value),
+            "direct_read_count" => direct_read_count = Some(value),
+            "direct_read_bytes" => direct_read_bytes = Some(value),
+            "direct_write_count" => direct_write_count = Some(value),
+            "direct_write_bytes" => direct_write_bytes = Some(value),
+            _ => {}
+        }
+    }
+
+    let read_bytes = arc_read_bytes
+        .unwrap_or(0)
+        .saturating_add(direct_read_bytes.unwrap_or(0));
+    let write_bytes = arc_write_bytes
+        .unwrap_or(0)
+        .saturating_add(direct_write_bytes.unwrap_or(0));
+    let read_ops = arc_read_count
+        .unwrap_or(0)
+        .saturating_add(direct_read_count.unwrap_or(0));
+    let write_ops = arc_write_count
+        .unwrap_or(0)
+        .saturating_add(direct_write_count.unwrap_or(0));
+
+    if read_bytes > 0 || write_bytes > 0 {
+        io_points.push(DataPoint {
+            value: read_bytes as f64,
+            attrs: vec![("pool", pool.into()), ("direction", "read".into())],
+        });
+        io_points.push(DataPoint {
+            value: write_bytes as f64,
+            attrs: vec![("pool", pool.into()), ("direction", "write".into())],
+        });
+    }
+    if read_ops > 0 || write_ops > 0 {
+        op_points.push(DataPoint {
+            value: read_ops as f64,
+            attrs: vec![("pool", pool.into()), ("direction", "read".into())],
+        });
+        op_points.push(DataPoint {
+            value: write_ops as f64,
+            attrs: vec![("pool", pool.into()), ("direction", "write".into())],
+        });
+    }
+}
+
+/// Parse the content of /proc/spl/kstat/zfs/<pool>/io (legacy 4-column
+/// `value name type mtime` format) and append per-pool I/O byte and
+/// operation points. We track `reads`, `writes`, `nread`, and `nwritten`.
 pub(crate) fn parse_pool_io(
     content: &str,
     pool: &str,
@@ -233,23 +336,34 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
 
+    /// Real OpenZFS arcstats fixture: 3-column `name type data` with two
+    /// header lines (numeric metadata + "name type data").
     const ARCSTATS_FIXTURE: &str = "\
-            5668  anonymous     4 1700000000000000000
-        15289344      other       4 1700000000000000001
-         4915200   hdr_size       4 1700000000000000002
-        4177920      muted       4 1700000000000000003
-       28704256   unexpected      4 1700000000000000004
-      56978944      mutex       4 1700000000000000005
-     104857600       size       4 1700000000000000006
-      14809088        mfu       4 1700000000000000007
-       5452544        mru       4 1700000000000000008
-      56978944       hits       4 1700000000000000009
-        12345       miss       4 1700000000000000010
-       32768      c_min       4 1700000000000000011
-     209715200      c_max       4 1700000000000000012
-     58213489   hit_rate       4 1700000000000000013
+23 1 0x01 148 40256 1988327387 80771575836092
+name                            type data
+hits                            4    23516748
+misses                          4    856751
+c_max                           4    10090446848
+size                            4    9637675168
 ";
 
+    /// Real OpenZFS <pool>/iostats fixture: 3-column `name type data` with
+    /// two header lines. ARC and direct counters are tracked separately.
+    const POOL_IOSTATS_FIXTURE: &str = "\
+82 1 0x01 26 7072 2174625776 80778525098463
+name                            type data
+arc_read_count                  4    856711
+arc_read_bytes                  4    13965119488
+arc_write_count                 4    5770298
+arc_write_bytes                 4    24341284311
+direct_read_count               4    0
+direct_read_bytes               4    0
+direct_write_count              4    0
+direct_write_bytes              4    0
+";
+
+    /// Legacy <pool>/io fixture: 4-column `value name type mtime` format
+    /// for fallback testing on older ZFS installations.
     const POOL_IO_FIXTURE: &str = "\
        123456      reads      4 1700000000000000000
         98765     writes      4 1700000000000000001
@@ -289,14 +403,16 @@ mod tests {
             })
     }
 
-    /// Build a fixture kstat-zfs tree under the system temp dir:
+    /// Build a fixture kstat-zfs tree under the system temp dir.
+    ///
+    /// Uses real OpenZFS 3-column `iostats` files for the pools.
     ///
     /// ```text
     /// arcstats            (top-level ARC stats file)
     /// notapool            (plain file at the root — must be skipped)
-    /// zfs/                (ZFS global directory — no io/state, skipped)
-    /// rpool/io rpool/state="ONLINE"
-    /// tank/io  tank/state="DEGRADED"
+    /// zfs/                (ZFS global directory — no iostats/state, skipped)
+    /// rpool/iostats rpool/state="ONLINE"
+    /// tank/iostats  tank/state="DEGRADED"
     /// ```
     fn fixture_tree(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("rne-zfs-{tag}-{}", std::process::id()));
@@ -314,9 +430,9 @@ mod tests {
         write(&root, "arcstats", ARCSTATS_FIXTURE);
         write(&root, "notapool", "just a file\n");
         std::fs::create_dir_all(root.join("zfs")).unwrap();
-        write(&root, "rpool/io", POOL_IO_FIXTURE);
+        write(&root, "rpool/iostats", POOL_IOSTATS_FIXTURE);
         write(&root, "rpool/state", "ONLINE\n");
-        write(&root, "tank/io", POOL_IO_FIXTURE);
+        write(&root, "tank/iostats", POOL_IOSTATS_FIXTURE);
         write(&root, "tank/state", "DEGRADED\n");
         root
     }
@@ -335,10 +451,13 @@ mod tests {
             .unwrap();
         if let Some(MetricData::Gauge(Gauge { data_points })) = &size.data {
             assert_eq!(data_points.len(), 2);
-            assert_eq!(point_value(data_points, "state", "size"), Some(104857600.0));
+            assert_eq!(
+                point_value(data_points, "state", "size"),
+                Some(9637675168.0)
+            );
             assert_eq!(
                 point_value(data_points, "state", "c_max"),
-                Some(209715200.0)
+                Some(10090446848.0)
             );
         } else {
             panic!("expected Gauge");
@@ -352,7 +471,7 @@ mod tests {
             assert_eq!(data_points.len(), 1);
             assert!(matches!(
                 data_points[0].value.as_ref(),
-                Some(PointValue::AsDouble(56978944.0))
+                Some(PointValue::AsDouble(23516748.0))
             ));
         } else {
             panic!("expected Sum");
@@ -366,7 +485,33 @@ mod tests {
             assert_eq!(data_points.len(), 1);
             assert!(matches!(
                 data_points[0].value.as_ref(),
-                Some(PointValue::AsDouble(12345.0))
+                Some(PointValue::AsDouble(856751.0))
+            ));
+        } else {
+            panic!("expected Sum");
+        }
+    }
+
+    #[test]
+    fn test_parse_arcstats_miss_alias() {
+        // "miss" (without trailing "es") must be accepted as an alias for "misses".
+        let fixture = "\
+1 1 0x01 3 100 0 0
+name type data
+miss 4 42
+";
+        let mut batch = MetricBatch::new("test".into());
+        parse_arcstats(fixture, &mut batch);
+
+        let metrics = metrics_of(&mut batch);
+        assert_eq!(metrics.len(), 1);
+        let misses = &metrics[0];
+        assert_eq!(misses.name, "system.zfs.arc.misses");
+        if let Some(MetricData::Sum(Sum { data_points, .. })) = &misses.data {
+            assert_eq!(data_points.len(), 1);
+            assert!(matches!(
+                data_points[0].value.as_ref(),
+                Some(PointValue::AsDouble(42.0))
             ));
         } else {
             panic!("expected Sum");
@@ -375,9 +520,14 @@ mod tests {
 
     #[test]
     fn test_parse_arcstats_missing_fields() {
-        // A minimal file without c_max/hits/miss still yields the size point.
+        // A minimal 3-column file without c_max/hits/misses still yields the size point.
+        let fixture = "\
+1 1 0x01 3 100 0 0
+name type data
+size 4 42
+";
         let mut batch = MetricBatch::new("test".into());
-        parse_arcstats("        42      size       4 1\n", &mut batch);
+        parse_arcstats(fixture, &mut batch);
 
         let metrics = metrics_of(&mut batch);
         assert_eq!(metrics.len(), 1);
@@ -393,14 +543,133 @@ mod tests {
 
     #[test]
     fn test_parse_arcstats_garbage_lines() {
-        // Non-numeric values and short lines must be skipped, not fail.
+        // Non-numeric values, short lines, and header lines must be skipped.
+        // The third column must be a valid u64; if it's garbage the line is ignored.
+        let fixture = "\
+1 1 0x01 3 100 0 0
+name type data
+bogus 4 notanumber
+size
+hits 4 notanumber
+";
         let mut batch = MetricBatch::new("test".into());
-        parse_arcstats("bogus\n      size\nhits notanumber 4 1\n", &mut batch);
+        parse_arcstats(fixture, &mut batch);
         assert!(metrics_of(&mut batch).is_empty());
     }
 
     #[test]
-    fn test_parse_pool_io() {
+    fn test_parse_pool_iostats() {
+        let mut io_points: Vec<DataPoint> = Vec::new();
+        let mut op_points: Vec<DataPoint> = Vec::new();
+        parse_pool_iostats(
+            POOL_IOSTATS_FIXTURE,
+            "rpool",
+            &mut io_points,
+            &mut op_points,
+        );
+
+        // read bytes = arc_read_bytes + direct_read_bytes = 13965119488 + 0
+        // write bytes = arc_write_bytes + direct_write_bytes = 24341284311 + 0
+        assert_eq!(io_points.len(), 2);
+        assert_eq!(io_points[0].value, 13965119488.0);
+        assert!(
+            io_points[0]
+                .attrs
+                .iter()
+                .any(|(k, v)| *k == "pool" && v == "rpool")
+        );
+        assert!(
+            io_points[0]
+                .attrs
+                .iter()
+                .any(|(k, v)| *k == "direction" && v == "read")
+        );
+        assert_eq!(io_points[1].value, 24341284311.0);
+        assert!(
+            io_points[1]
+                .attrs
+                .iter()
+                .any(|(k, v)| *k == "direction" && v == "write")
+        );
+
+        // read ops = arc_read_count + direct_read_count = 856711 + 0
+        // write ops = arc_write_count + direct_write_count = 5770298 + 0
+        assert_eq!(op_points.len(), 2);
+        assert_eq!(op_points[0].value, 856711.0);
+        assert!(
+            op_points[0]
+                .attrs
+                .iter()
+                .any(|(k, v)| *k == "direction" && v == "read")
+        );
+        assert_eq!(op_points[1].value, 5770298.0);
+        assert!(
+            op_points[1]
+                .attrs
+                .iter()
+                .any(|(k, v)| *k == "direction" && v == "write")
+        );
+    }
+
+    #[test]
+    fn test_parse_pool_iostats_with_direct() {
+        // Test that arc + direct are summed correctly.
+        let fixture = "\
+1 1 0x01 8 200 0 0
+name type data
+arc_read_count 4 100
+arc_read_bytes 4 1000
+direct_read_count 4 50
+direct_read_bytes 4 500
+arc_write_count 4 200
+arc_write_bytes 4 2000
+direct_write_count 4 75
+direct_write_bytes 4 750
+";
+        let mut io_points: Vec<DataPoint> = Vec::new();
+        let mut op_points: Vec<DataPoint> = Vec::new();
+        parse_pool_iostats(fixture, "tank", &mut io_points, &mut op_points);
+
+        assert_eq!(io_points.len(), 2);
+        // read bytes: 1000 + 500 = 1500
+        assert_eq!(io_points[0].value, 1500.0);
+        assert!(
+            io_points[0]
+                .attrs
+                .iter()
+                .any(|(k, v)| *k == "direction" && v == "read")
+        );
+        // write bytes: 2000 + 750 = 2750
+        assert_eq!(io_points[1].value, 2750.0);
+        assert!(
+            io_points[1]
+                .attrs
+                .iter()
+                .any(|(k, v)| *k == "direction" && v == "write")
+        );
+
+        assert_eq!(op_points.len(), 2);
+        // read ops: 100 + 50 = 150
+        assert_eq!(op_points[0].value, 150.0);
+        assert!(
+            op_points[0]
+                .attrs
+                .iter()
+                .any(|(k, v)| *k == "direction" && v == "read")
+        );
+        // write ops: 200 + 75 = 275
+        assert_eq!(op_points[1].value, 275.0);
+        assert!(
+            op_points[1]
+                .attrs
+                .iter()
+                .any(|(k, v)| *k == "direction" && v == "write")
+        );
+    }
+
+    #[test]
+    fn test_parse_pool_io_legacy() {
+        // Legacy 4-column io format fallback.
         let mut io_points: Vec<DataPoint> = Vec::new();
         let mut op_points: Vec<DataPoint> = Vec::new();
         parse_pool_io(POOL_IO_FIXTURE, "rpool", &mut io_points, &mut op_points);
@@ -463,7 +732,7 @@ mod tests {
             assert_eq!(data_points.len(), 4);
             assert_eq!(
                 point_value(data_points, "direction", "read"),
-                Some(1073741824.0)
+                Some(13965119488.0)
             );
         } else {
             panic!("expected Sum");
@@ -477,11 +746,11 @@ mod tests {
             assert_eq!(data_points.len(), 4);
             assert_eq!(
                 point_value(data_points, "direction", "read"),
-                Some(123456.0)
+                Some(856711.0)
             );
             assert_eq!(
                 point_value(data_points, "direction", "write"),
-                Some(98765.0)
+                Some(5770298.0)
             );
         } else {
             panic!("expected Sum");
