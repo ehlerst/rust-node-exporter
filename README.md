@@ -44,7 +44,7 @@ Options:
       --exclude-mounts <PATTERNS>    Comma-separated wildcard patterns to exclude
                                      from filesystem metrics (device or mountpoint
                                      match; * = any characters)
-                                     [default: *loop*,*snap*]
+                                     [default: *loop*,*snap*,/run/user/*,/sys/*]
   -h, --help                         Print help
   -V, --version                      Print version
 ```
