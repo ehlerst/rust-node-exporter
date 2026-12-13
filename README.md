@@ -121,8 +121,10 @@ services:
       - /sys:/sys:ro
       # Optional — only needed for the SMART collector
       # (--collectors all,smart). smartctl ships in the image.
-      #cap_add: [SYS_RAWIO]
+      # Requires privileged: true so Docker's device cgroup allows
+      # raw block/NVMe ioctls (CAP_SYS_RAWIO alone is not enough).
       #- /dev:/dev:ro
+    #privileged: true
     command: --endpoint http://127.0.0.1:4317 --interval 30 --collectors all
 ```
 

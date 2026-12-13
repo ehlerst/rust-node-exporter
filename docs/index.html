@@ -290,9 +290,10 @@ WantedBy=multi-user.target</code></pre>
     restart: unless-stopped
     volumes:
       - /sys:/sys:ro
-      # Optional — only for the SMART collector (--collectors all,smart):
-      #cap_add: [SYS_RAWIO]
+      # Optional — only for the SMART collector (--collectors all,smart).
+      # Requires privileged: true (CAP_SYS_RAWIO alone hits EPERM):
       #- /dev:/dev:ro
+    #privileged: true
     command: --endpoint http://127.0.0.1:4317 --interval 30 --collectors all</code></pre>
   <p>Do <strong>not</strong> bind-mount <code>/proc:/proc:ro</code> on TrueNAS SCALE (25.10.8+): <code>runc</code> fails with <code>open /proc/thread-self/attr/apparmor/exec: read-only file system</code>. With <code>network_mode: host</code> + <code>pid: host</code>, the container already gets a host-scoped procfs mount (CPU, memory, diskstats, netdev, ZFS, etc.), though <code>/proc/mounts</code> reflects the container's mount namespace rather than the host's. Point <code>--endpoint</code> elsewhere (e.g. <code>http://otel-collector:4317</code>) to push across networks, and add <code>--collectors all,smart</code> plus the commented <code>cap_add</code>/<code>/dev</code> lines for SMART metrics.</p>
 </section>
