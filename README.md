@@ -95,10 +95,12 @@ process exits non-zero.
 
 ## Benchmarks
 
-Measured on x86-64 Linux, `~/.cargo/bin/cargo build --release`
-(cargo 1.100.0):
+Measured on x86-64 Linux (`kminiserv`), `~/.cargo/bin/cargo build --release`
+(cargo 1.100.0), all 18 collectors pushing to `http://otlp.k.net:4317`:
 
 | Metric | Value |
 |---|---|
-| Binary size (`target/release/rust-node-exporter`) | 4,015,560 bytes (~3.8 MiB) |
-| Steady-state process RSS (`VmRSS`) | ~4.4 MiB |
+| Binary size (unstripped) | 4,093,672 bytes (~3.9 MiB) |
+| Binary size (stripped) | 2,832,488 bytes (~2.7 MiB) |
+| Live process RSS (`VmRSS` / `VmHWM`) | ~7.0 MiB (`7,188 KiB`) |
+| CPU (10 scrapes @ 1s, incl. startup) | 50 ms (~≤ 0.033% avg @ 15s) |
