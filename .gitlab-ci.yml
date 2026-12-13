@@ -1,0 +1,192 @@
+variables:
+  BINARY_NAME: rust-node-exporter
+  DEB_PACKAGE: rust-node-exporter
+  CARGO_HOME: $CI_PROJECT_DIR/.cargo
+
+stages:
+  - check
+  - build
+  - release
+
+cache:
+  key: "$CI_JOB_NAME-$CI_COMMIT_REF_SLUG"
+  paths:
+    - .cargo/registry/cache
+    - .cargo/registry/index
+    - .cargo/git
+    - target/
+
+check:
+  stage: check
+  image: rust:latest
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - if: $CI_PIPELINE_SOURCE == "web"
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends protobuf-compiler
+    - rustup component add rustfmt clippy
+  script:
+    - cargo fmt --check
+    - cargo clippy --all-targets -- -D warnings
+    - cargo test
+
+.build_template:
+  stage: build
+  image: rust:latest
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends protobuf-compiler dpkg-dev ${CROSS_PKGS}
+    - rustup target add "${RUST_TARGET}"
+  script:
+    - |
+      if [ -n "${CROSS_CC}" ]; then
+        TARGET_UPPER=$(echo "${RUST_TARGET}" | tr 'a-z-' 'A-Z_')
+        export "CARGO_TARGET_${TARGET_UPPER}_LINKER=${CROSS_CC}"
+      fi
+      cargo build --release --target "${RUST_TARGET}"
+    - |
+      BINARY="target/${RUST_TARGET}/release/${BINARY_NAME}"
+      if [ -n "${CROSS_CC}" ]; then
+        STRIP_TOOL="${CROSS_CC%-gcc}-strip"
+      else
+        STRIP_TOOL="strip"
+      fi
+      "${STRIP_TOOL}" "${BINARY}"
+    - |
+      REF_NAME="${CI_COMMIT_TAG:-$CI_COMMIT_REF_SLUG}"
+      VERSION="${CI_COMMIT_TAG#v}"
+      if ! echo "${VERSION}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
+        VERSION="0.0.0"
+      fi
+
+      DEB_ROOT="deb-root"
+      rm -rf "${DEB_ROOT}"
+      mkdir -p "${DEB_ROOT}/DEBIAN"
+      mkdir -p "${DEB_ROOT}/usr/local/bin"
+      mkdir -p "${DEB_ROOT}/etc/systemd/system"
+
+      cp "target/${RUST_TARGET}/release/${BINARY_NAME}" "${DEB_ROOT}/usr/local/bin/"
+      cp "systemd/rust-node-exporter.service" "${DEB_ROOT}/etc/systemd/system/"
+
+      MAINTAINER="${GITLAB_USER_LOGIN} <${GITLAB_USER_EMAIL}>"
+      sed -e "s|@VERSION@|${VERSION}|g" \
+          -e "s|@ARCH@|${DEB_ARCH}|g" \
+          -e "s|@MAINTAINER@|${MAINTAINER}|g" \
+          -e "s|@REPOSITORY@|${CI_PROJECT_PATH}|g" \
+          "packaging/deb/control.in" > "${DEB_ROOT}/DEBIAN/control"
+
+      cp "packaging/deb/conffiles" "${DEB_ROOT}/DEBIAN/conffiles"
+      cp "packaging/deb/postinst" "${DEB_ROOT}/DEBIAN/postinst"
+      chmod 755 "${DEB_ROOT}/DEBIAN/postinst"
+      cp "packaging/deb/prerm" "${DEB_ROOT}/DEBIAN/prerm"
+      chmod 755 "${DEB_ROOT}/DEBIAN/prerm"
+
+      mkdir -p dist
+      DEB_FILE="dist/${DEB_PACKAGE}_${VERSION}_${DEB_SUFFIX}.deb"
+      dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_FILE}"
+
+      ARCHIVE="dist/${BINARY_NAME}-${REF_NAME}-${RUST_TARGET}.tar.gz"
+      tar -czf "${ARCHIVE}" -C "target/${RUST_TARGET}/release" "${BINARY_NAME}"
+      sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+  artifacts:
+    name: "release-${DEB_SUFFIX}-${CI_COMMIT_REF_SLUG}"
+    expire_in: 30 days
+    paths:
+      - dist/*.deb
+      - dist/*.tar.gz
+      - dist/*.sha256
+
+build:amd64:
+  extends: .build_template
+  variables:
+    DEB_ARCH: amd64
+    DEB_SUFFIX: amd64
+    RUST_TARGET: x86_64-unknown-linux-gnu
+    CROSS_CC: ""
+    CROSS_PKGS: ""
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+
+build:arm64:
+  extends: .build_template
+  variables:
+    DEB_ARCH: arm64
+    DEB_SUFFIX: arm64
+    RUST_TARGET: aarch64-unknown-linux-gnu
+    CROSS_CC: aarch64-linux-gnu-gcc
+    CROSS_PKGS: gcc-aarch64-linux-gnu
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+
+build:armv7:
+  extends: .build_template
+  variables:
+    DEB_ARCH: armhf
+    DEB_SUFFIX: armv7-armhf
+    RUST_TARGET: armv7-unknown-linux-gnueabihf
+    CROSS_CC: arm-linux-gnueabihf-gcc
+    CROSS_PKGS: gcc-arm-linux-gnueabihf
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+
+build:armv6:
+  extends: .build_template
+  variables:
+    DEB_ARCH: armhf
+    DEB_SUFFIX: armv6-armhf
+    RUST_TARGET: arm-unknown-linux-gnueabihf
+    CROSS_CC: arm-linux-gnueabihf-gcc
+    CROSS_PKGS: gcc-arm-linux-gnueabihf
+  allow_failure: true
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+
+release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  needs:
+    - job: build:amd64
+      artifacts: true
+    - job: build:arm64
+      artifacts: true
+    - job: build:armv7
+      artifacts: true
+    - job: build:armv6
+      artifacts: true
+      optional: true
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+  before_script:
+    - apk add --no-cache curl
+  script:
+    - |
+      PACKAGE_VERSION="${CI_COMMIT_TAG#v}"
+      REGISTRY_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/${BINARY_NAME}/${PACKAGE_VERSION}"
+      set -- \
+        --name "Release ${CI_COMMIT_TAG}" \
+        --tag-name "${CI_COMMIT_TAG}" \
+        --description "Automated release for ${CI_COMMIT_TAG}"
+      for file in dist/*; do
+        [ -f "$file" ] || continue
+        name=$(basename "$file")
+        echo "Uploading ${name}..."
+        curl --fail --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "${file}" "${REGISTRY_URL}/${name}"
+        set -- "$@" --assets-link "{\"name\":\"${name}\",\"url\":\"${REGISTRY_URL}/${name}\"}"
+      done
+      release-cli create "$@"
