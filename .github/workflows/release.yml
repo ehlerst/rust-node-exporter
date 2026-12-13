@@ -19,21 +19,25 @@ jobs:
       matrix:
         include:
           - arch: amd64
+            deb_suffix: amd64
             target: x86_64-unknown-linux-gnu
             cc: ""
             cross_pkgs: ""
             continue-on-error: false
           - arch: arm64
+            deb_suffix: arm64
             target: aarch64-unknown-linux-gnu
             cc: aarch64-linux-gnu-gcc
             cross_pkgs: gcc-aarch64-linux-gnu
             continue-on-error: false
           - arch: armhf
+            deb_suffix: armv7-armhf
             target: armv7-unknown-linux-gnueabihf
             cc: arm-linux-gnueabihf-gcc
             cross_pkgs: gcc-arm-linux-gnueabihf
             continue-on-error: false
-          - arch: armel
+          - arch: armhf
+            deb_suffix: armv6-armhf
             target: arm-unknown-linux-gnueabihf
             cc: arm-linux-gnueabihf-gcc
             cross_pkgs: gcc-arm-linux-gnueabihf
@@ -67,7 +71,8 @@ jobs:
         run: |
           BINARY="target/${{ matrix.target }}/release/$BINARY_NAME"
           if [ -n "${{ matrix.cc }}" ]; then
-            STRIP_TOOL="${{ matrix.cc }}-strip"
+            CC="${{ matrix.cc }}"
+            STRIP_TOOL="${CC%-gcc}-strip"
           else
             STRIP_TOOL="strip"
           fi
@@ -120,7 +125,7 @@ jobs:
           EOF
           chmod 755 "$DEB_ROOT/DEBIAN/prerm"
 
-          DEB_FILE="${DEB_PACKAGE}_${VERSION}_${{ matrix.arch }}.deb"
+          DEB_FILE="${DEB_PACKAGE}_${VERSION}_${{ matrix.deb_suffix }}.deb"
           dpkg-deb --build --root-owner-group "$DEB_ROOT" "$DEB_FILE"
 
       - name: Package tarball
@@ -133,9 +138,9 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.arch }}
+          name: release-${{ matrix.deb_suffix }}
           path: |
-            ${DEB_PACKAGE}_*_${{ matrix.arch }}.deb
+            ${DEB_PACKAGE}_*_${{ matrix.deb_suffix }}.deb
             ${BINARY_NAME}-*-${{ matrix.target }}.tar.gz
             ${BINARY_NAME}-*-${{ matrix.target }}.tar.gz.sha256
 
