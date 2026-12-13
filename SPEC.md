@@ -254,6 +254,12 @@ where defined, with conservative fallbacks for Linux-specific metrics not yet st
 |---|---|---|---|---|
 | `system.thermal_zone.temperature` | Gauge | Cel | `/sys/class/thermal/thermal_zone*/temp` | Thermal zone temperature; attributes `zone` (e.g. `thermal_zone0`), `type` |
 
+### Btrfs
+| Metric | Type | Unit | `/sys` source | Notes |
+|---|---|---|---|---|
+| `system.btrfs.allocation.bytes` | Gauge | By | `/sys/fs/btrfs/<uuid>/allocation/{data,metadata,system}/{total_bytes,bytes_used}` | Allocation bytes; attributes `uuid`, `label`, `type` (data,metadata,system), `state` (total,used) |
+| `system.btrfs.device.errors` | Sum (cumulative) | {errors} | `/sys/fs/btrfs/<uuid>/devinfo/*/error_stats` | Per-device error counters; attributes `uuid`, `label`, `device`, `type` (write_errs,read_errs,flush_errs,corruption_errs,generation_errs) |
+
 ---
 
 ## 5. Graceful SIGINT Shutdown Contract
