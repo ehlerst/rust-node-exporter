@@ -41,6 +41,10 @@ Options:
       --exclude-devices <PATTERNS>   Comma-separated device name patterns to exclude
                                      from diskstats (trailing * = prefix match)
                                      [default: loop*]
+      --exclude-mounts <PATTERNS>    Comma-separated wildcard patterns to exclude
+                                     from filesystem metrics (device or mountpoint
+                                     match; * = any characters)
+                                     [default: *loop*,*snap*]
   -h, --help                         Print help
   -V, --version                      Print version
 ```

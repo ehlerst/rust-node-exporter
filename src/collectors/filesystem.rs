@@ -1,12 +1,73 @@
 use crate::metrics::{DataPoint, MetricBatch};
 
 /// Collect filesystem usage metrics from /proc/mounts + statvfs(2).
-pub fn collect(batch: &mut MetricBatch) {
+///
+/// `exclude_mounts` is a comma-separated list of wildcard patterns
+/// (`*` = any characters); a mount entry is skipped when its device or
+/// mountpoint matches any pattern. An empty string disables filtering.
+pub fn collect(batch: &mut MetricBatch, exclude_mounts: &str) {
     let mounts = super::read_proc("/proc/mounts");
-    collect_from(&mounts, batch);
+    collect_from(&mounts, exclude_mounts, batch);
 }
 
-fn collect_from(mounts: &str, batch: &mut MetricBatch) {
+/// Match `text` against a pattern where `*` matches any run of characters
+/// (including none) at any position: `*loop*` matches `/dev/loop0`,
+/// `tmp*` matches `tmpfs`, `*.snap` matches `foo.snap`, and a pattern
+/// without `*` requires an exact match.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    // Index of the last `*` in the pattern (for backtracking) and the
+    // text position it was last extended to.
+    let mut star_pi: Option<usize> = None;
+    let mut ti_after_star = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            ti_after_star = ti;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            // Extend the last `*` by one character and retry.
+            ti_after_star += 1;
+            ti = ti_after_star;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    // Only trailing `*` characters may remain unmatched.
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// True when a comma-separated wildcard pattern list excludes a mount entry
+/// (device or mountpoint match). An empty or all-whitespace string disables
+/// filtering.
+fn mount_excluded(device: &str, mountpoint: &str, exclude_patterns: &str) -> bool {
+    let trimmed = exclude_patterns.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for pat in trimmed.split(',') {
+        let pat = pat.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        if wildcard_match(pat, device) || wildcard_match(pat, mountpoint) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_from(mounts: &str, exclude_mounts: &str, batch: &mut MetricBatch) {
     let entries = parse_mounts(mounts);
 
     let mut usage_points: Vec<DataPoint> = Vec::new();
@@ -16,6 +77,11 @@ fn collect_from(mounts: &str, batch: &mut MetricBatch) {
     for entry in &entries {
         // Skip pseudo/virtual filesystems
         if is_pseudo_fs(&entry.fstype) {
+            continue;
+        }
+
+        // Skip loop/snap (or user-configured) mounts
+        if mount_excluded(&entry.device, &entry.mountpoint, exclude_mounts) {
             continue;
         }
 
@@ -277,5 +343,69 @@ tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime 0 0
         assert_eq!(real[0].mountpoint, "/");
         assert_eq!(real[1].mountpoint, "/boot");
         assert_eq!(real[2].mountpoint, "/home");
+    }
+
+    #[test]
+    fn test_wildcard_match_contains() {
+        assert!(wildcard_match("*loop*", "/dev/loop0"));
+        assert!(wildcard_match("*loop*", "/dev/loop12"));
+        assert!(wildcard_match("*snap*", "/snap/core20/1234"));
+        assert!(wildcard_match("*snap*", "/var/lib/snapd/snaps/foo.snap"));
+        assert!(!wildcard_match("*loop*", "/dev/sda1"));
+        assert!(!wildcard_match("*snap*", "/home"));
+    }
+
+    #[test]
+    fn test_wildcard_match_prefix_suffix_exact() {
+        // Prefix
+        assert!(wildcard_match("tmp*", "tmpfs"));
+        assert!(!wildcard_match("tmp*", "sda1"));
+        // Suffix
+        assert!(wildcard_match("*.snap", "foo.snap"));
+        assert!(!wildcard_match("*.snap", "snap/foo"));
+        // Exact
+        assert!(wildcard_match("sda1", "sda1"));
+        assert!(!wildcard_match("sda1", "sda2"));
+        // `*` matches the empty run
+        assert!(wildcard_match("*", ""));
+        assert!(wildcard_match("*", "anything"));
+    }
+
+    #[test]
+    fn test_mount_excluded_default_patterns() {
+        let default = "*loop*,*snap*";
+        // Device match
+        assert!(mount_excluded("/dev/loop0", "/snap/core20/1234", default));
+        assert!(mount_excluded("/dev/loop12", "/some/mount", default));
+        // Mountpoint match (device clean)
+        assert!(mount_excluded("/dev/sda3", "/snap/core20/1234", default));
+        assert!(mount_excluded(
+            "/dev/ram0",
+            "/var/lib/snapd/snaps/foo.snap",
+            default
+        ));
+        // Neither matches: kept
+        assert!(!mount_excluded("/dev/sda1", "/", default));
+        assert!(!mount_excluded("/dev/nvme0n1p1", "/home", default));
+        assert!(!mount_excluded("/dev/sda2", "/boot", default));
+    }
+
+    #[test]
+    fn test_mount_excluded_empty_disables_filtering() {
+        assert!(!mount_excluded("/dev/loop0", "/dev/loop0", ""));
+        assert!(!mount_excluded("/dev/loop0", "/snap/core20/1234", "   "));
+        assert!(!mount_excluded("tmpfs", "/run", ",,"));
+    }
+
+    #[test]
+    fn test_mount_excluded_custom_patterns() {
+        assert!(mount_excluded("tmpfs", "/run", "tmp*"));
+        assert!(mount_excluded("/dev/sda9", "/boot", "/dev/sda*"));
+        assert!(!mount_excluded("/dev/sda1", "/", "nvme*"));
+        assert!(mount_excluded("devtmpfs", "/dev", "*tmpfs"));
+        // Exact match without wildcards
+        assert!(mount_excluded("sda", "/", "sda"));
+        assert!(mount_excluded("/dev/fd0", "/media/usb", "*usb*,fd*"));
+        assert!(!mount_excluded("/dev/sda1", "/", "*usb*,fd*"));
     }
 }

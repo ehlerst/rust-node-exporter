@@ -61,6 +61,7 @@ pub fn collect(
     batch: &mut MetricBatch,
     cpu: &mut CpuCollector,
     exclude_devices: &str,
+    exclude_mounts: &str,
 ) {
     if enabled.contains("cpu") {
         cpu.collect(batch);
@@ -84,7 +85,7 @@ pub fn collect(
         diskstats::collect(batch, exclude_devices);
     }
     if enabled.contains("filesystem") {
-        filesystem::collect(batch);
+        filesystem::collect(batch, exclude_mounts);
     }
     if enabled.contains("hwmon") {
         hwmon::collect(batch);

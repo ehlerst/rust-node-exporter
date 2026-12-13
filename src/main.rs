@@ -33,6 +33,12 @@ struct Cli {
     /// Comma-separated device name patterns to exclude from diskstats (trailing * = prefix match)
     #[arg(long, default_value = "loop*")]
     exclude_devices: String,
+
+    /// Comma-separated wildcard patterns to exclude from filesystem metrics; a
+    /// mount is skipped when its device or mountpoint matches (* = any characters,
+    /// empty string disables filtering)
+    #[arg(long, default_value = "*loop*,*snap*")]
+    exclude_mounts: String,
 }
 
 #[tokio::main]
@@ -76,6 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &mut batch,
                 &mut cpu_collector,
                 &cli.exclude_devices,
+                &cli.exclude_mounts,
             );
             let request = batch.build_request();
             exporter.push(request).await;
@@ -89,7 +96,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("SIGINT received, shutting down...");
 
             // Best-effort final flush
-            collectors::collect(&enabled, &mut batch, &mut cpu_collector, &cli.exclude_devices);
+            collectors::collect(
+                &enabled,
+                &mut batch,
+                &mut cpu_collector,
+                &cli.exclude_devices,
+                &cli.exclude_mounts,
+            );
             let request = batch.build_request();
             exporter.push(request).await;
         }
