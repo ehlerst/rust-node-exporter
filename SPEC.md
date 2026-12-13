@@ -114,6 +114,14 @@ OPTIONS:
       --exclude-devices <PATTERNS>  Comma-separated device name patterns to
                              exclude from diskstats (trailing * = prefix match)
                              [default: loop*]
+      --exclude-mounts <PATTERNS>   Comma-separated wildcard patterns to
+                             exclude from filesystem metrics. A mount is
+                             skipped when its device or mountpoint matches;
+                             * matches any run of characters at any position
+                             (e.g. *loop* matches /dev/loop0, tmp* is a
+                             prefix match, *.snap is a suffix match);
+                             empty string disables filtering
+                             [default: *loop*,*snap*]
   -h, --help                 Print help
   -V, --version              Print version
 ```
