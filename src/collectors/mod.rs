@@ -2,6 +2,7 @@ use crate::metrics::MetricBatch;
 use std::collections::HashSet;
 
 mod cpu;
+mod cpufreq;
 mod diskstats;
 mod entropy;
 mod filefd;
@@ -14,6 +15,7 @@ mod netdev;
 mod netstat;
 mod pressure;
 mod sockstat;
+mod thermal_zone;
 mod timex;
 mod vmstat;
 
@@ -37,6 +39,8 @@ pub const ALL_COLLECTORS: &[&str] = &[
     "pressure",
     "filefd",
     "entropy",
+    "cpufreq",
+    "thermal_zone",
 ];
 
 /// Parse a comma-separated collector list. Returns "all" expanded.
@@ -100,6 +104,12 @@ pub fn collect(enabled: &HashSet<&str>, batch: &mut MetricBatch, cpu: &mut CpuCo
     }
     if enabled.contains("entropy") {
         entropy::collect(batch);
+    }
+    if enabled.contains("cpufreq") {
+        cpufreq::collect(batch);
+    }
+    if enabled.contains("thermal_zone") {
+        thermal_zone::collect(batch);
     }
 }
 
