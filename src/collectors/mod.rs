@@ -5,11 +5,13 @@ mod cpu;
 mod diskstats;
 mod filesystem;
 mod hwmon;
+mod kernel_stat;
 mod loadavg;
 mod meminfo;
 mod netdev;
 mod netstat;
 mod sockstat;
+mod timex;
 mod vmstat;
 
 pub use cpu::CpuCollector;
@@ -27,6 +29,8 @@ pub const ALL_COLLECTORS: &[&str] = &[
     "hwmon",
     "netstat",
     "sockstat",
+    "kernel_stat",
+    "timex",
 ];
 
 /// Parse a comma-separated collector list. Returns "all" expanded.
@@ -75,6 +79,12 @@ pub fn collect(enabled: &HashSet<&str>, batch: &mut MetricBatch, cpu: &mut CpuCo
     }
     if enabled.contains("sockstat") {
         sockstat::collect(batch);
+    }
+    if enabled.contains("kernel_stat") {
+        kernel_stat::collect(batch);
+    }
+    if enabled.contains("timex") {
+        timex::collect(batch);
     }
 }
 
