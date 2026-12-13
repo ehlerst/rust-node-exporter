@@ -82,11 +82,13 @@ pub fn collect(batch: &mut MetricBatch) {
     tx.modes = 0;
     let _rc = unsafe { libc::adjtimex(&mut tx) };
 
+    // Casts are needed on 32-bit targets (e.g. armv7/armv6) where c_long is i32.
+    #[allow(clippy::unnecessary_cast)]
     let snap = TimexSnapshot {
-        offset_us: tx.offset,
-        freq_scaled: tx.freq,
-        maxerror_us: tx.maxerror,
-        esterror_us: tx.esterror,
+        offset_us: tx.offset as i64,
+        freq_scaled: tx.freq as i64,
+        maxerror_us: tx.maxerror as i64,
+        esterror_us: tx.esterror as i64,
         status: tx.status,
     };
 

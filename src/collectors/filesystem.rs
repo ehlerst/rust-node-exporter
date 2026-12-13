@@ -213,12 +213,14 @@ fn statvfs_impl(path: &str) -> Option<StatvfsResult> {
         return None;
     }
     let buf = unsafe { buf.assume_init() };
+    // Casts are needed on 32-bit targets (e.g. armv7/armv6) where statvfs fields are u32.
+    #[allow(clippy::unnecessary_cast)]
     Some(StatvfsResult {
-        blocks: buf.f_blocks,
-        block_size: buf.f_bsize,
-        blocks_avail: buf.f_bavail,
-        files: buf.f_files,
-        files_free: buf.f_ffree,
+        blocks: buf.f_blocks as u64,
+        block_size: buf.f_bsize as u64,
+        blocks_avail: buf.f_bavail as u64,
+        files: buf.f_files as u64,
+        files_free: buf.f_ffree as u64,
     })
 }
 
