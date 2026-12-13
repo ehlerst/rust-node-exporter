@@ -46,6 +46,7 @@
     <a href="#metrics">Metrics</a>
     <a href="#cli">CLI</a>
     <a href="#systemd">systemd</a>
+    <a href="#docker">Docker / TrueNAS</a>
     <a href="#otelcol">OTel Config</a>
     <a href="#quickstart">Quickstart</a>
   </div>
@@ -266,6 +267,35 @@ SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target</code></pre>
+</section>
+
+<section id="docker">
+  <h2>Docker / TrueNAS SCALE</h2>
+  <p class="section-desc">Prebuilt multi-arch images (<code>linux/amd64</code>, <code>linux/arm64</code>) are pushed to Docker Hub on every <code>v*</code> tag. The image contains the stripped binary, <code>ca-certificates</code>, and <code>smartmontools</code> (for the opt-in <code>smart</code> collector).</p>
+
+  <h3>Plain Docker</h3>
+  <pre class="code-block"><code>docker run -d --name rust-node-exporter --pid host --network host \
+  -v /proc:/proc:ro -v /sys:/sys:ro \
+  ehlers320/rust-node-exporter:latest \
+  --endpoint http://127.0.0.1:4317 --interval 30 --collectors all</code></pre>
+
+  <h3>TrueNAS SCALE (Custom App)</h3>
+  <p>On TrueNAS SCALE: <strong>Apps → Discover Apps → Custom App → Install via YAML</strong>:</p>
+  <pre class="code-block"><code>services:
+  rust-node-exporter:
+    image: ehlers320/rust-node-exporter:latest
+    container_name: rust-node-exporter
+    pid: host
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - /proc:/proc:ro
+      - /sys:/sys:ro
+      # Optional — only for the SMART collector (--collectors all,smart):
+      #cap_add: [SYS_RAWIO]
+      #- /dev:/dev:ro
+    command: --endpoint http://127.0.0.1:4317 --interval 30 --collectors all</code></pre>
+  <p><code>network_mode: host</code> + <code>pid: host</code> expose the host's <code>/proc</code>/<code>/sys</code> and let the container reach a collector on the host at <code>http://127.0.0.1:4317</code>; point <code>--endpoint</code> elsewhere (e.g. <code>http://otel-collector:4317</code>) to push across networks. Add <code>--collectors all,smart</code> plus the commented <code>cap_add</code>/<code>/dev</code> lines for SMART metrics.</p>
 </section>
 
 <section id="otelcol">
