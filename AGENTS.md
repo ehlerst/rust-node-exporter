@@ -47,4 +47,4 @@ systemd/                systemd unit (KillSignal=SIGINT, hardened)
 ```
 
 Then commit to `main` with a short imperative message (no
-conventional-commit prefix). Do **not** push to any remote.
+conventional-commit prefix).
