@@ -1,41 +1,9 @@
 use clap::Parser;
+use rust_node_exporter::metrics::{DataPoint, MetricBatch};
+use rust_node_exporter::otlp::OtlpExporter;
 use std::time::Duration;
 use tokio::signal;
 use tokio::time;
-
-// Generated protobuf types from build.rs — must mirror the proto package hierarchy
-// so that `super::super::super` references resolve correctly.
-pub mod proto {
-    pub mod opentelemetry {
-        pub mod proto {
-            pub mod collector {
-                pub mod metrics {
-                    pub mod v1 {
-                        tonic::include_proto!("opentelemetry.proto.collector.metrics.v1");
-                    }
-                }
-            }
-            pub mod metrics {
-                pub mod v1 {
-                    tonic::include_proto!("opentelemetry.proto.metrics.v1");
-                }
-            }
-            pub mod common {
-                pub mod v1 {
-                    tonic::include_proto!("opentelemetry.proto.common.v1");
-                }
-            }
-            pub mod resource {
-                pub mod v1 {
-                    tonic::include_proto!("opentelemetry.proto.resource.v1");
-                }
-            }
-        }
-    }
-}
-
-use proto::opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest;
-use proto::opentelemetry::proto::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
 
 /// Minimal OTLP/gRPC-only Linux node exporter.
 #[derive(Parser)]
@@ -66,23 +34,25 @@ struct Cli {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
+    let service_name = cli
+        .service_name
+        .unwrap_or_else(|| hostname().unwrap_or_else(|| "unknown".into()));
+
     eprintln!(
-        "rust-node-exporter v{} starting — endpoint={} interval={}s",
+        "rust-node-exporter v{} starting — endpoint={} interval={}s service={service_name}",
         env!("CARGO_PKG_VERSION"),
         cli.endpoint,
         cli.interval,
     );
 
-    // Connect to the OTLP collector
-    let mut client = MetricsServiceClient::connect(cli.endpoint.clone()).await?;
-
-    let interval = Duration::from_secs(cli.interval);
     let timeout = Duration::from_secs(cli.timeout);
+    let interval = Duration::from_secs(cli.interval);
 
-    // Placeholder: build an empty metrics request until collectors are implemented
-    let empty_request = ExportMetricsServiceRequest {
-        resource_metrics: Vec::new(),
-    };
+    // Connect to the OTLP collector
+    let mut exporter = OtlpExporter::connect(cli.endpoint.clone(), timeout).await?;
+
+    // Pre-allocated metric batch, reused every scrape
+    let mut batch = MetricBatch::new(service_name);
 
     let collection_loop = async {
         let mut ticker = time::interval(interval);
@@ -91,19 +61,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         loop {
             ticker.tick().await;
-
-            // TODO: run enabled collectors, build MetricBatch, serialize to request
-            match time::timeout(timeout, client.export(empty_request.clone())).await {
-                Ok(Ok(resp)) => {
-                    let _ = resp; // TODO: log partial success info
-                }
-                Ok(Err(e)) => {
-                    eprintln!("Export error: {e}");
-                }
-                Err(_elapsed) => {
-                    eprintln!("Export timed out after {timeout:?}");
-                }
-            }
+            collect_metrics(&mut batch);
+            let request = batch.build_request();
+            exporter.push(request).await;
         }
     };
 
@@ -114,10 +74,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("SIGINT received, shutting down...");
 
             // Best-effort final flush
-            let _ = time::timeout(timeout, client.export(empty_request.clone())).await;
+            collect_metrics(&mut batch);
+            let request = batch.build_request();
+            exporter.push(request).await;
         }
     }
 
     eprintln!("Shutdown complete.");
     Ok(())
+}
+
+/// Run all enabled collectors and populate the metric batch.
+///
+/// This is a placeholder — individual collectors will be implemented in
+/// subsequent beads. Currently emits a single `system.uptime` gauge to
+/// validate the end-to-end pipeline.
+fn collect_metrics(batch: &mut MetricBatch) {
+    // Placeholder: a single uptime metric to validate the pipeline
+    let uptime = read_uptime_secs().unwrap_or(0.0);
+    batch.add_gauge(
+        "system.uptime",
+        "System uptime",
+        "s",
+        &[DataPoint {
+            value: uptime,
+            attrs: vec![],
+        }],
+    );
+}
+
+/// Read system uptime from /proc/uptime.
+fn read_uptime_secs() -> Option<f64> {
+    let content = std::fs::read_to_string("/proc/uptime").ok()?;
+    let first_field = content.split_ascii_whitespace().next()?;
+    first_field.parse::<f64>().ok()
+}
+
+/// Get the system hostname.
+fn hostname() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
 }

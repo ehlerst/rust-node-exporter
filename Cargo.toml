@@ -6,10 +6,15 @@ description = "Minimal OTLP/gRPC-only Linux node exporter"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
-tonic = { version = "0.14", features = ["transport"] }
+tonic = { version = "0.14", features = ["channel", "codegen"] }
 tonic-prost = "0.14"
 prost = "0.14"
 clap = { version = "4", features = ["derive"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio-stream = "0.1"
+tonic = { version = "0.14", features = ["channel", "codegen", "server"] }
