@@ -7,10 +7,10 @@ set -euo pipefail
 # Usage:
 #   ./scripts/deploy-deb.sh --endpoint http://otel-collector:4317 host1 host2 ...
 #   ./scripts/deploy-deb.sh --endpoint http://otel-collector:4317 --hosts-file hosts.txt
-#   ./scripts/deploy-deb.sh --endpoint http://otel-collector:4317 --version 0.2.1 --dry-run host1 host2
+#   ./scripts/deploy-deb.sh --endpoint http://otel-collector:4317 --version 0.2.2 --dry-run host1 host2
 
 REPO="ehlerst/rust-node-exporter"
-VERSION="0.2.1"
+VERSION="0.2.2"
 ENDPOINT=""
 INTERVAL="30"
 FALLBACK_USER="tim"
@@ -26,7 +26,7 @@ Usage: deploy-deb.sh --endpoint <URL> [OPTIONS] [HOST...]
 Options:
   -e, --endpoint <URL>        OTLP/gRPC endpoint to configure in the systemd unit (required)
   -i, --interval <SECS>       Collection interval in seconds [default: 30]
-  -v, --version <VER>         Release version without leading 'v' [default: 0.2.1]
+  -v, --version <VER>         Release version without leading 'v' [default: 0.2.2]
   -u, --fallback-user <USER>  SSH user to try if root login fails [default: tim]
   -f, --hosts-file <FILE>     File with one hostname/IP per line (# comments allowed)
       --purge-old             Purge prometheus-node-exporter apt package after stopping
