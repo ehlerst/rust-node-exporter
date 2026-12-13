@@ -10,6 +10,7 @@ mod loadavg;
 mod meminfo;
 mod netdev;
 mod netstat;
+mod pressure;
 mod sockstat;
 mod timex;
 mod vmstat;
@@ -31,6 +32,7 @@ pub const ALL_COLLECTORS: &[&str] = &[
     "sockstat",
     "kernel_stat",
     "timex",
+    "pressure",
 ];
 
 /// Parse a comma-separated collector list. Returns "all" expanded.
@@ -85,6 +87,9 @@ pub fn collect(enabled: &HashSet<&str>, batch: &mut MetricBatch, cpu: &mut CpuCo
     }
     if enabled.contains("timex") {
         timex::collect(batch);
+    }
+    if enabled.contains("pressure") {
+        pressure::collect(batch);
     }
 }
 
