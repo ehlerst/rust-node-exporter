@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 env:
-  CARGO: ~/.cargo/bin/cargo
+  CARGO: cargo
 
 jobs:
   check:

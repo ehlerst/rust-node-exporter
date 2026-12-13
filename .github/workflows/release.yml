@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 env:
-  CARGO: ~/.cargo/bin/cargo
+  CARGO: cargo
   BINARY_NAME: rust-node-exporter
 
 jobs:
