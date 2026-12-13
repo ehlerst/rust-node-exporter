@@ -725,6 +725,7 @@ name = "rust-node-exporter"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "prost",
  "tokio",
  "tokio-stream",

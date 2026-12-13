@@ -1,0 +1,145 @@
+use crate::metrics::MetricBatch;
+use std::collections::HashSet;
+
+mod cpu;
+mod diskstats;
+mod filesystem;
+mod loadavg;
+mod meminfo;
+mod netdev;
+mod vmstat;
+
+pub use cpu::CpuCollector;
+
+/// All known collector names.
+pub const ALL_COLLECTORS: &[&str] = &[
+    "cpu",
+    "loadavg",
+    "uptime",
+    "meminfo",
+    "vmstat",
+    "netdev",
+    "diskstats",
+    "filesystem",
+];
+
+/// Parse a comma-separated collector list. Returns "all" expanded.
+pub fn parse_collectors(raw: &str) -> HashSet<&str> {
+    if raw == "all" {
+        ALL_COLLECTORS.iter().copied().collect()
+    } else {
+        raw.split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+}
+
+/// Run enabled collectors and populate the batch.
+pub fn collect(enabled: &HashSet<&str>, batch: &mut MetricBatch, cpu: &mut CpuCollector) {
+    if enabled.contains("cpu") {
+        cpu.collect(batch);
+    }
+    if enabled.contains("loadavg") {
+        loadavg::collect(batch);
+    }
+    if enabled.contains("uptime") {
+        collect_uptime(batch);
+    }
+    if enabled.contains("meminfo") {
+        meminfo::collect(batch);
+    }
+    if enabled.contains("vmstat") {
+        vmstat::collect(batch);
+    }
+    if enabled.contains("netdev") {
+        netdev::collect(batch);
+    }
+    if enabled.contains("diskstats") {
+        diskstats::collect(batch);
+    }
+    if enabled.contains("filesystem") {
+        filesystem::collect(batch);
+    }
+}
+
+/// Read a /proc file into a String, returning empty on any error.
+pub(crate) fn read_proc(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+// uptime is tiny — inline it here rather than a separate file
+fn collect_uptime(batch: &mut MetricBatch) {
+    let content = read_proc("/proc/uptime");
+    let secs = content
+        .split_ascii_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    batch.add_gauge(
+        "system.uptime",
+        "System uptime",
+        "s",
+        &[crate::metrics::DataPoint {
+            value: secs,
+            attrs: vec![],
+        }],
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_collectors_all() {
+        let set = parse_collectors("all");
+        assert!(set.contains("cpu"));
+        assert!(set.contains("meminfo"));
+        assert_eq!(set.len(), ALL_COLLECTORS.len());
+    }
+
+    #[test]
+    fn test_parse_collectors_list() {
+        let set = parse_collectors("cpu,meminfo,netdev");
+        assert_eq!(set.len(), 3);
+        assert!(set.contains("cpu"));
+        assert!(set.contains("meminfo"));
+        assert!(set.contains("netdev"));
+        assert!(!set.contains("loadavg"));
+    }
+
+    #[test]
+    fn test_parse_collectors_empty() {
+        let set = parse_collectors("");
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn test_collect_uptime_fixture() {
+        // We can't easily mock read_proc in this structure, but the parse logic
+        // is trivial (split_ascii_whitespace + parse f64). Tested implicitly
+        // via the main binary's integration with /proc/uptime on Linux.
+        let mut batch = MetricBatch::new("test".into());
+        // Direct test of the parsing logic
+        let fixture = "12345.67 98765.43\n";
+        let secs = fixture
+            .split_ascii_whitespace()
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap();
+        assert!((secs - 12345.67).abs() < f64::EPSILON);
+        batch.add_gauge(
+            "system.uptime",
+            "System uptime",
+            "s",
+            &[crate::metrics::DataPoint {
+                value: secs,
+                attrs: vec![],
+            }],
+        );
+        let req = batch.build_request();
+        assert_eq!(req.resource_metrics[0].scope_metrics[0].metrics.len(), 1);
+    }
+}

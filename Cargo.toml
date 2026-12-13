@@ -10,6 +10,7 @@ tonic = { version = "0.14", features = ["channel", "codegen"] }
 tonic-prost = "0.14"
 prost = "0.14"
 clap = { version = "4", features = ["derive"] }
+libc = "0.2"
 
 [build-dependencies]
 tonic-prost-build = "0.14"

@@ -1,5 +1,6 @@
 use clap::Parser;
-use rust_node_exporter::metrics::{DataPoint, MetricBatch};
+use rust_node_exporter::collectors::{self, CpuCollector};
+use rust_node_exporter::metrics::MetricBatch;
 use rust_node_exporter::otlp::OtlpExporter;
 use std::time::Duration;
 use tokio::signal;
@@ -39,20 +40,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| hostname().unwrap_or_else(|| "unknown".into()));
 
     eprintln!(
-        "rust-node-exporter v{} starting — endpoint={} interval={}s service={service_name}",
+        "rust-node-exporter v{} starting — endpoint={} interval={}s service={service_name} collectors={}",
         env!("CARGO_PKG_VERSION"),
         cli.endpoint,
         cli.interval,
+        cli.collectors,
     );
 
     let timeout = Duration::from_secs(cli.timeout);
     let interval = Duration::from_secs(cli.interval);
+    let enabled = collectors::parse_collectors(&cli.collectors);
 
     // Connect to the OTLP collector
     let mut exporter = OtlpExporter::connect(cli.endpoint.clone(), timeout).await?;
 
     // Pre-allocated metric batch, reused every scrape
     let mut batch = MetricBatch::new(service_name);
+
+    // Stateful CPU collector (computes utilization from deltas)
+    let mut cpu_collector = CpuCollector::new();
 
     let collection_loop = async {
         let mut ticker = time::interval(interval);
@@ -61,7 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         loop {
             ticker.tick().await;
-            collect_metrics(&mut batch);
+            collectors::collect(&enabled, &mut batch, &mut cpu_collector);
             let request = batch.build_request();
             exporter.push(request).await;
         }
@@ -74,7 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("SIGINT received, shutting down...");
 
             // Best-effort final flush
-            collect_metrics(&mut batch);
+            collectors::collect(&enabled, &mut batch, &mut cpu_collector);
             let request = batch.build_request();
             exporter.push(request).await;
         }
@@ -82,32 +88,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("Shutdown complete.");
     Ok(())
-}
-
-/// Run all enabled collectors and populate the metric batch.
-///
-/// This is a placeholder — individual collectors will be implemented in
-/// subsequent beads. Currently emits a single `system.uptime` gauge to
-/// validate the end-to-end pipeline.
-fn collect_metrics(batch: &mut MetricBatch) {
-    // Placeholder: a single uptime metric to validate the pipeline
-    let uptime = read_uptime_secs().unwrap_or(0.0);
-    batch.add_gauge(
-        "system.uptime",
-        "System uptime",
-        "s",
-        &[DataPoint {
-            value: uptime,
-            attrs: vec![],
-        }],
-    );
-}
-
-/// Read system uptime from /proc/uptime.
-fn read_uptime_secs() -> Option<f64> {
-    let content = std::fs::read_to_string("/proc/uptime").ok()?;
-    let first_field = content.split_ascii_whitespace().next()?;
-    first_field.parse::<f64>().ok()
 }
 
 /// Get the system hostname.
