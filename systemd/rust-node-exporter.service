@@ -1,0 +1,42 @@
+[Unit]
+Description=rust-node-exporter — minimal OTLP/gRPC-only Linux node exporter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust flags to taste (see README.md). KillSignal=SIGINT triggers the
+# final scrape + export flush defined in SPEC.md §5 before a clean exit.
+ExecStart=/usr/local/bin/rust-node-exporter \
+    --endpoint http://localhost:4317 \
+    --interval 15 \
+    --collectors all
+KillSignal=SIGINT
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+# --- Hardening ---
+# The exporter only reads /proc and /sys and never writes to disk, so a
+# fully read-only root is safe.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
