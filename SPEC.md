@@ -111,6 +111,9 @@ OPTIONS:
                                       netstat, sockstat, kernel_stat, timex,
                                       pressure, filefd, entropy, cpufreq,
                                       thermal_zone
+      --exclude-devices <PATTERNS>  Comma-separated device name patterns to
+                             exclude from diskstats (trailing * = prefix match)
+                             [default: loop*]
   -h, --help                 Print help
   -V, --version              Print version
 ```

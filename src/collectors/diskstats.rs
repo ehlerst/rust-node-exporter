@@ -1,12 +1,38 @@
 use crate::metrics::{DataPoint, MetricBatch};
 
 /// Collect disk I/O metrics from /proc/diskstats.
-pub fn collect(batch: &mut MetricBatch) {
+pub fn collect(batch: &mut MetricBatch, exclude_devices: &str) {
     let content = super::read_proc("/proc/diskstats");
-    collect_from(&content, batch);
+    collect_from(&content, exclude_devices, batch);
 }
 
-fn collect_from(content: &str, batch: &mut MetricBatch) {
+/// Match a device name against exclude patterns.
+///
+/// Patterns are comma-separated. A trailing `*` means prefix match
+/// (e.g. `loop*` matches `loop0`, `loop99`). Otherwise exact match.
+/// An empty or all-whitespace string disables filtering.
+fn device_excluded(device: &str, exclude_patterns: &str) -> bool {
+    let trimmed = exclude_patterns.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for pat in trimmed.split(',') {
+        let pat = pat.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        if let Some(prefix) = pat.strip_suffix('*') {
+            if device.starts_with(prefix) {
+                return true;
+            }
+        } else if device == pat {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_from(content: &str, exclude_devices: &str, batch: &mut MetricBatch) {
     let mut io_points: Vec<DataPoint> = Vec::new();
     let mut ops_points: Vec<DataPoint> = Vec::new();
     let mut io_time_points: Vec<DataPoint> = Vec::new();
@@ -18,7 +44,11 @@ fn collect_from(content: &str, batch: &mut MetricBatch) {
             continue;
         }
 
-        let device = fields[2].to_string();
+        let device = fields[2];
+        if device_excluded(device, exclude_devices) {
+            continue;
+        }
+        let device = device.to_string();
         let parse = |i: usize| -> u64 { fields.get(i).and_then(|s| s.parse().ok()).unwrap_or(0) };
 
         let reads = parse(3);
@@ -95,12 +125,51 @@ mod tests {
    8       0 sda 123456 12345 9876543 1234567 234567 34567 7654321 2345678 0 345678 3456789 0 0 0 0 12345 54321
    8       1 sda1 12345 1234 987654 123456 23456 3456 765432 234567 0 34567 345678 0 0 0 0 1234 5432
  259       0 nvme0n1 987654 98765 76543210 9876543 876543 87654 65432109 8765432 0 987654 9876543 0 0 0 0 98765 87654
+   7       0 loop0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       1 loop1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+ 253       0 ram0 100 200 1600 300 400 500 3200 600 0 700 900 0 0 0 0 800 1000
 ";
+
+    /// Helper: extract device names from a metric's data points.
+    fn device_names(
+        metric: &crate::proto::opentelemetry::proto::metrics::v1::Metric,
+    ) -> Vec<String> {
+        let data_points = match &metric.data {
+            Some(crate::proto::opentelemetry::proto::metrics::v1::metric::Data::Sum(sum)) => {
+                &sum.data_points
+            }
+            Some(crate::proto::opentelemetry::proto::metrics::v1::metric::Data::Gauge(gauge)) => {
+                &gauge.data_points
+            }
+            _ => return vec![],
+        };
+        let mut names: Vec<String> = data_points
+            .iter()
+            .filter_map(|dp| {
+                dp.attributes.iter().find_map(|a| {
+                    if a.key == "device" {
+                        a.value.as_ref().and_then(|v| {
+                            if let Some(crate::proto::opentelemetry::proto::common::v1::any_value::Value::StringValue(s)) = &v.value {
+                                Some(s.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
 
     #[test]
     fn test_collect_diskstats() {
         let mut batch = MetricBatch::new("test".into());
-        collect_from(FIXTURE, &mut batch);
+        collect_from(FIXTURE, "", &mut batch);
 
         let req = batch.build_request();
         let metrics = &req.resource_metrics[0].scope_metrics[0].metrics;
@@ -114,8 +183,8 @@ mod tests {
         if let Some(crate::proto::opentelemetry::proto::metrics::v1::metric::Data::Sum(sum)) =
             &io.data
         {
-            // 3 disks * 2 directions = 6 data points
-            assert_eq!(sum.data_points.len(), 6);
+            // 6 disks * 2 directions = 12 data points (no filtering)
+            assert_eq!(sum.data_points.len(), 12);
         } else {
             panic!("expected Sum");
         }
@@ -134,7 +203,7 @@ mod tests {
     #[test]
     fn test_diskstats_sector_conversion() {
         let mut batch = MetricBatch::new("test".into());
-        collect_from(FIXTURE, &mut batch);
+        collect_from(FIXTURE, "", &mut batch);
 
         let req = batch.build_request();
         let metrics = &req.resource_metrics[0].scope_metrics[0].metrics;
@@ -168,5 +237,142 @@ mod tests {
         } else {
             panic!("expected Sum");
         }
+    }
+
+    #[test]
+    fn test_exclude_loop_default() {
+        // Default 'loop*' excludes loop0/loop1 but keeps sda/sda1/nvme0n1/ram0.
+        let mut batch = MetricBatch::new("test".into());
+        collect_from(FIXTURE, "loop*", &mut batch);
+
+        let req = batch.build_request();
+        let metrics = &req.resource_metrics[0].scope_metrics[0].metrics;
+
+        let io = metrics
+            .iter()
+            .find(|m| m.name == "system.disk.io")
+            .expect("disk.io");
+
+        let names = device_names(io);
+        assert!(
+            !names.contains(&"loop0".to_string()),
+            "loop0 should be excluded"
+        );
+        assert!(
+            !names.contains(&"loop1".to_string()),
+            "loop1 should be excluded"
+        );
+        assert!(names.contains(&"sda".to_string()), "sda should be present");
+        assert!(
+            names.contains(&"sda1".to_string()),
+            "sda1 should be present"
+        );
+        assert!(
+            names.contains(&"nvme0n1".to_string()),
+            "nvme0n1 should be present"
+        );
+
+        // 4 remaining disks * 2 directions = 8 data points
+        if let Some(crate::proto::opentelemetry::proto::metrics::v1::metric::Data::Sum(sum)) =
+            &io.data
+        {
+            assert_eq!(sum.data_points.len(), 8);
+        } else {
+            panic!("expected Sum");
+        }
+    }
+
+    #[test]
+    fn test_exclude_empty_includes_loop() {
+        // Empty list should include loop devices.
+        let mut batch = MetricBatch::new("test".into());
+        collect_from(FIXTURE, "", &mut batch);
+
+        let req = batch.build_request();
+        let metrics = &req.resource_metrics[0].scope_metrics[0].metrics;
+
+        let io = metrics
+            .iter()
+            .find(|m| m.name == "system.disk.io")
+            .expect("disk.io");
+
+        let names = device_names(io);
+        assert!(
+            names.contains(&"loop0".to_string()),
+            "loop0 should be present"
+        );
+        assert!(
+            names.contains(&"loop1".to_string()),
+            "loop1 should be present"
+        );
+    }
+
+    #[test]
+    fn test_exclude_custom_pattern() {
+        // Custom pattern 'loop*,ram*' excludes both loop and ram devices.
+        let mut batch = MetricBatch::new("test".into());
+        collect_from(FIXTURE, "loop*,ram*", &mut batch);
+
+        let req = batch.build_request();
+        let metrics = &req.resource_metrics[0].scope_metrics[0].metrics;
+
+        let io = metrics
+            .iter()
+            .find(|m| m.name == "system.disk.io")
+            .expect("disk.io");
+
+        let names = device_names(io);
+        assert!(
+            !names.contains(&"loop0".to_string()),
+            "loop0 should be excluded"
+        );
+        assert!(
+            !names.contains(&"loop1".to_string()),
+            "loop1 should be excluded"
+        );
+        assert!(
+            !names.contains(&"ram0".to_string()),
+            "ram0 should be excluded"
+        );
+        assert!(names.contains(&"sda".to_string()), "sda should be present");
+
+        // 3 remaining disks * 2 directions = 6 data points
+        if let Some(crate::proto::opentelemetry::proto::metrics::v1::metric::Data::Sum(sum)) =
+            &io.data
+        {
+            assert_eq!(sum.data_points.len(), 6);
+        } else {
+            panic!("expected Sum");
+        }
+    }
+
+    #[test]
+    fn test_device_excluded_exact_match() {
+        assert!(device_excluded("loop0", "loop0"));
+        assert!(!device_excluded("loop0", "loop1"));
+        assert!(!device_excluded("sda", "loop0"));
+    }
+
+    #[test]
+    fn test_device_excluded_prefix_match() {
+        assert!(device_excluded("loop0", "loop*"));
+        assert!(device_excluded("loop99", "loop*"));
+        assert!(device_excluded("loop", "loop*"));
+        assert!(!device_excluded("sda", "loop*"));
+        assert!(!device_excluded("xloop", "loop*"));
+    }
+
+    #[test]
+    fn test_device_excluded_empty_disabled() {
+        assert!(!device_excluded("loop0", ""));
+        assert!(!device_excluded("loop0", "  "));
+        assert!(!device_excluded("loop0", ","));
+    }
+
+    #[test]
+    fn test_device_excluded_multi_pattern() {
+        assert!(device_excluded("loop0", "loop*,ram*"));
+        assert!(device_excluded("ram0", "loop*,ram*"));
+        assert!(!device_excluded("sda", "loop*,ram*"));
     }
 }

@@ -56,7 +56,12 @@ pub fn parse_collectors(raw: &str) -> HashSet<&str> {
 }
 
 /// Run enabled collectors and populate the batch.
-pub fn collect(enabled: &HashSet<&str>, batch: &mut MetricBatch, cpu: &mut CpuCollector) {
+pub fn collect(
+    enabled: &HashSet<&str>,
+    batch: &mut MetricBatch,
+    cpu: &mut CpuCollector,
+    exclude_devices: &str,
+) {
     if enabled.contains("cpu") {
         cpu.collect(batch);
     }
@@ -76,7 +81,7 @@ pub fn collect(enabled: &HashSet<&str>, batch: &mut MetricBatch, cpu: &mut CpuCo
         netdev::collect(batch);
     }
     if enabled.contains("diskstats") {
-        diskstats::collect(batch);
+        diskstats::collect(batch, exclude_devices);
     }
     if enabled.contains("filesystem") {
         filesystem::collect(batch);

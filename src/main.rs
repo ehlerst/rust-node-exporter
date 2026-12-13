@@ -29,6 +29,10 @@ struct Cli {
     /// Comma-separated list of collectors: cpu,loadavg,uptime,meminfo,vmstat,netdev,diskstats,filesystem,hwmon,netstat,sockstat,kernel_stat,timex,pressure,filefd,entropy,cpufreq,thermal_zone
     #[arg(long, default_value = "all")]
     collectors: String,
+
+    /// Comma-separated device name patterns to exclude from diskstats (trailing * = prefix match)
+    #[arg(long, default_value = "loop*")]
+    exclude_devices: String,
 }
 
 #[tokio::main]
@@ -67,7 +71,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         loop {
             ticker.tick().await;
-            collectors::collect(&enabled, &mut batch, &mut cpu_collector);
+            collectors::collect(
+                &enabled,
+                &mut batch,
+                &mut cpu_collector,
+                &cli.exclude_devices,
+            );
             let request = batch.build_request();
             exporter.push(request).await;
         }
@@ -80,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("SIGINT received, shutting down...");
 
             // Best-effort final flush
-            collectors::collect(&enabled, &mut batch, &mut cpu_collector);
+            collectors::collect(&enabled, &mut batch, &mut cpu_collector, &cli.exclude_devices);
             let request = batch.build_request();
             exporter.push(request).await;
         }
