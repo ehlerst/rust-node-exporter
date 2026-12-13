@@ -109,7 +109,8 @@ OPTIONS:
                              Options: cpu, loadavg, uptime, meminfo, vmstat,
                                       netdev, diskstats, filesystem, hwmon,
                                       netstat, sockstat, kernel_stat, timex,
-                                      pressure, filefd, entropy
+                                      pressure, filefd, entropy, cpufreq,
+                                      thermal_zone
   -h, --help                 Print help
   -V, --version              Print version
 ```
@@ -231,6 +232,16 @@ where defined, with conservative fallbacks for Linux-specific metrics not yet st
 | Metric | Type | Unit | `/proc` source | Notes |
 |---|---|---|---|---|
 | `system.entropy.available` | Gauge | bit | `/proc/sys/kernel/random/entropy_avail` | Available entropy in bits |
+
+### CPU Frequency (cpufreq)
+| Metric | Type | Unit | `/sys` source | Notes |
+|---|---|---|---|---|
+| `system.cpu.frequency` | Gauge | Hz | `/sys/devices/system/cpu/cpu*/cpufreq/scaling_{cur,min,max}_freq` | CPU frequency; attributes `cpu` (e.g. `cpu0`), `kind` ∈ {current,min,max} |
+
+### Thermal Zones
+| Metric | Type | Unit | `/sys` source | Notes |
+|---|---|---|---|---|
+| `system.thermal_zone.temperature` | Gauge | Cel | `/sys/class/thermal/thermal_zone*/temp` | Thermal zone temperature; attributes `zone` (e.g. `thermal_zone0`), `type` |
 
 ---
 
