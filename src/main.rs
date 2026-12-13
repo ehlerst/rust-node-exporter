@@ -1,5 +1,5 @@
 use clap::Parser;
-use rust_node_exporter::collectors::{self, CpuCollector};
+use rust_node_exporter::collectors::{self, CpuCollector, SmartCollector};
 use rust_node_exporter::metrics::MetricBatch;
 use rust_node_exporter::otlp::OtlpExporter;
 use std::time::Duration;
@@ -26,9 +26,13 @@ struct Cli {
     #[arg(long = "service-name")]
     service_name: Option<String>,
 
-    /// Comma-separated list of collectors: btrfs,cpu,loadavg,uptime,meminfo,vmstat,netdev,diskstats,filesystem,hwmon,netstat,sockstat,kernel_stat,timex,pressure,filefd,entropy,cpufreq,thermal_zone
+    /// Comma-separated list of collectors: btrfs,cpu,loadavg,uptime,meminfo,vmstat,netdev,diskstats,filesystem,hwmon,netstat,sockstat,kernel_stat,timex,pressure,filefd,entropy,cpufreq,thermal_zone (plus opt-in: smart)
     #[arg(long, default_value = "all")]
     collectors: String,
+
+    /// Interval between smartctl invocations in seconds (0 = every scrape)
+    #[arg(long, default_value = "600")]
+    smart_interval: u64,
 
     /// Comma-separated device name patterns to exclude from diskstats (trailing * = prefix match)
     #[arg(long, default_value = "loop*")]
@@ -70,6 +74,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Stateful CPU collector (computes utilization from deltas)
     let mut cpu_collector = CpuCollector::new();
 
+    // Stateful SMART collector (cached polling, opt-in only)
+    let mut smart_collector = SmartCollector::new(Duration::from_secs(cli.smart_interval));
+
     let collection_loop = async {
         let mut ticker = time::interval(interval);
         // Skip immediate first tick — wait the full interval before first scrape
@@ -81,6 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &enabled,
                 &mut batch,
                 &mut cpu_collector,
+                &mut smart_collector,
                 &cli.exclude_devices,
                 &cli.exclude_mounts,
             );
@@ -100,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &enabled,
                 &mut batch,
                 &mut cpu_collector,
+                &mut smart_collector,
                 &cli.exclude_devices,
                 &cli.exclude_mounts,
             );

@@ -15,12 +15,14 @@ mod meminfo;
 mod netdev;
 mod netstat;
 mod pressure;
+pub mod smart;
 mod sockstat;
 mod thermal_zone;
 mod timex;
 mod vmstat;
 
 pub use cpu::CpuCollector;
+pub use smart::SmartCollector;
 
 /// All known collector names.
 pub const ALL_COLLECTORS: &[&str] = &[
@@ -46,14 +48,25 @@ pub const ALL_COLLECTORS: &[&str] = &[
 ];
 
 /// Parse a comma-separated collector list. Returns "all" expanded.
+/// "all" within a comma list (e.g. "all,smart") expands to
+/// ALL_COLLECTORS plus the extra tokens.
 pub fn parse_collectors(raw: &str) -> HashSet<&str> {
-    if raw == "all" {
-        ALL_COLLECTORS.iter().copied().collect()
+    let tokens: Vec<&str> = raw
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if tokens.contains(&"all") {
+        let mut set: HashSet<&str> = ALL_COLLECTORS.iter().copied().collect();
+        for t in tokens {
+            if t != "all" {
+                set.insert(t);
+            }
+        }
+        set
     } else {
-        raw.split(',')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect()
+        tokens.into_iter().collect()
     }
 }
 
@@ -62,6 +75,7 @@ pub fn collect(
     enabled: &HashSet<&str>,
     batch: &mut MetricBatch,
     cpu: &mut CpuCollector,
+    smart: &mut SmartCollector,
     exclude_devices: &str,
     exclude_mounts: &str,
 ) {
@@ -122,6 +136,9 @@ pub fn collect(
     if enabled.contains("thermal_zone") {
         thermal_zone::collect(batch);
     }
+    if enabled.contains("smart") {
+        smart.collect(batch);
+    }
 }
 
 /// Read a /proc file into a String, returning empty on any error.
@@ -175,6 +192,22 @@ mod tests {
     fn test_parse_collectors_empty() {
         let set = parse_collectors("");
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn test_parse_collectors_all_plus_smart() {
+        let set = parse_collectors("all,smart");
+        // Should include all default collectors + smart
+        assert!(set.contains("cpu"));
+        assert!(set.contains("smart"));
+        assert_eq!(set.len(), ALL_COLLECTORS.len() + 1);
+    }
+
+    #[test]
+    fn test_parse_collectors_smart_only() {
+        let set = parse_collectors("smart");
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("smart"));
     }
 
     #[test]

@@ -111,6 +111,9 @@ OPTIONS:
                                       netstat, sockstat, kernel_stat, timex,
                                       pressure, filefd, entropy, cpufreq,
                                       thermal_zone
+                             Opt-in only (not in 'all'): smart
+      --smart-interval <SECS>
+                             Seconds between smartctl invocations [default: 600]
       --exclude-devices <PATTERNS>  Comma-separated device name patterns to
                              exclude from diskstats (trailing * = prefix match)
                              [default: loop*]
@@ -259,6 +262,16 @@ where defined, with conservative fallbacks for Linux-specific metrics not yet st
 |---|---|---|---|---|
 | `system.btrfs.allocation.bytes` | Gauge | By | `/sys/fs/btrfs/<uuid>/allocation/{data,metadata,system}/{total_bytes,bytes_used}` | Allocation bytes; attributes `uuid`, `label`, `type` (data,metadata,system), `state` (total,used) |
 | `system.btrfs.device.errors` | Sum (cumulative) | {errors} | `/sys/fs/btrfs/<uuid>/devinfo/*/error_stats` | Per-device error counters; attributes `uuid`, `label`, `device`, `type` (write_errs,read_errs,flush_errs,corruption_errs,generation_errs) |
+
+### SMART (opt-in only; requires `smartctl`)
+| Metric | Type | Unit | Source | Notes |
+|---|---|---|---|---|
+| `system.disk.smart.healthy` | Gauge | 1 | `smartctl -a -n standby` | 1 = PASSED, 0 = FAILED; attribute `device` |
+| `system.disk.smart.temperature` | Gauge | Cel | `smartctl -a -n standby` | Drive temperature; attribute `device` |
+| `system.disk.smart.power_on_hours` | Gauge | h | `smartctl -a -n standby` | Power-on hours; attribute `device` |
+| `system.disk.smart.reallocated_sectors` | Gauge | {sectors} | `smartctl -a -n standby` | Reallocated sector count; attribute `device` |
+| `system.disk.smart.pending_sectors` | Gauge | {sectors} | `smartctl -a -n standby` | Pending sector count; attribute `device` |
+| `system.disk.smart.uncorrectable_errors` | Gauge | {errors} | `smartctl -a -n standby` | Uncorrectable sector errors; attribute `device` |
 
 ---
 
