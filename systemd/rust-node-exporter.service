@@ -16,6 +16,14 @@ TimeoutStopSec=30
 Restart=on-failure
 RestartSec=5
 
+# --- Resource limits (cgroup guardrails) ---
+# Steady-state usage is ~7 MiB RSS and well under 0.1% CPU; these leave
+# generous headroom for startup/reconnect spikes while preventing runaways.
+MemoryHigh=32M
+MemoryMax=64M
+CPUQuota=10%
+TasksMax=32
+
 # --- Hardening ---
 # The exporter only reads /proc and /sys and never writes to disk, so a
 # fully read-only root is safe.
