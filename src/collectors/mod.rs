@@ -4,6 +4,7 @@ use std::collections::HashSet;
 mod cpu;
 mod diskstats;
 mod filesystem;
+mod hwmon;
 mod loadavg;
 mod meminfo;
 mod netdev;
@@ -21,6 +22,7 @@ pub const ALL_COLLECTORS: &[&str] = &[
     "netdev",
     "diskstats",
     "filesystem",
+    "hwmon",
 ];
 
 /// Parse a comma-separated collector list. Returns "all" expanded.
@@ -60,6 +62,9 @@ pub fn collect(enabled: &HashSet<&str>, batch: &mut MetricBatch, cpu: &mut CpuCo
     }
     if enabled.contains("filesystem") {
         filesystem::collect(batch);
+    }
+    if enabled.contains("hwmon") {
+        hwmon::collect(batch);
     }
 }
 
