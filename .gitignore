@@ -28,3 +28,8 @@ hooks/
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+
+# Added by cargo
+
+/target

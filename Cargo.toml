@@ -1,0 +1,15 @@
+[package]
+name = "rust-node-exporter"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal OTLP/gRPC-only Linux node exporter"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tonic = { version = "0.14", features = ["transport"] }
+tonic-prost = "0.14"
+prost = "0.14"
+clap = { version = "4", features = ["derive"] }
+
+[build-dependencies]
+tonic-prost-build = "0.14"

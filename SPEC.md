@@ -1,0 +1,225 @@
+# rust-node-exporter — Specification
+
+A minimal, maximum-efficiency OTLP/gRPC-only Linux node exporter.  
+No Prometheus HTTP server, no Prometheus text format, no HTTP scrape endpoint.
+
+---
+
+## 1. OTLP/gRPC Dependency Choice
+
+### Options evaluated
+
+| Approach | Crates | Binary size impact | Abstraction layers |
+|---|---|---|---|
+| **A. tonic + prost + vendored proto** | `tonic`, `prost`, `tonic-build` | Smallest possible | Zero — just generated protobuf types + tonic client stub |
+| **B. opentelemetry-proto (gen-tonic) + tonic** | `opentelemetry-proto`, `tonic`, `prost` | Medium | Generated types + tonic client, but `collector::metrics` module gated behind `metrics` feature |
+| **C. opentelemetry-otlp SDK** | `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`, `http`, `axum`/`hyper`, … | Largest | 4+ layers (API → SDK → OTLP exporter → HTTP transport) |
+
+### Decision: **Approach A — vendored proto files + `tonic-build`**
+
+Rationale:
+- `opentelemetry-proto` v0.33 gates the `collector::metrics::v1` module (which contains
+  `ExportMetricsServiceRequest` and `MetricsServiceClient`) behind its `metrics` feature.
+  That feature pulls in `opentelemetry` + `opentelemetry_sdk` — the exact SDK bloat we
+  must avoid per project rules.
+- By vendoring only the 4 proto files we need (`common.proto`, `resource.proto`,
+  `metrics.proto`, `metrics_service.proto`) and generating code via `tonic-build` in
+  `build.rs`, we get **exactly** the types and client stub we need with **zero** SDK
+  dependency. No `opentelemetry`, no `opentelemetry_sdk`.
+- Approach C (the full SDK) adds multiple layers we don't need. We only push metrics to
+  a single gRPC endpoint; we don't need SDK-span-scope managers, baggage propagators,
+  or pluggable exporters.
+
+**Cargo.toml dependencies:**
+```toml
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tonic = { version = "0.14", features = ["transport"] }
+prost = "0.14"
+clap = { version = "4", features = ["derive"] }
+
+[build-dependencies]
+tonic-build = "0.14"
+```
+
+**Vendored proto files** (in `proto/opentelemetry/proto/`):
+- `common/v1/common.proto` — `AnyValue`, `KeyValue`, `InstrumentationScope`
+- `resource/v1/resource.proto` — `Resource`
+- `metrics/v1/metrics.proto` — `ResourceMetrics`, `Metric`, `NumberDataPoint`, etc.
+- `collector/metrics/v1/metrics_service.proto` — `ExportMetricsServiceRequest`, `MetricsService`
+
+---
+
+## 2. Reusable Typed MetricBatch Design
+
+### Goals
+- **Zero per-scrape `String` formatting allocations.** All metric names, descriptions, units,
+  and attribute keys are `&'static str`.
+- **Pre-allocated vectors.** Each collector allocates its batch once (or reuses a pooled batch)
+  with known capacities, then fills typed data points directly into the protobuf structures.
+- **No intermediate text format.** Data flows from `/proc` and `/sys` into prost-generated
+  structs without string interpolation.
+
+### Architecture
+
+```
+┌─────────────┐     ┌──────────────────┐     ┌────────────────────────────┐
+│  Collector   │────▸│  MetricBatch      │────▸│  ExportMetricsServiceReq   │
+│  (per-subsys)│     │  (typed, reusable)│     │  (prost-encoded gRPC body) │
+└─────────────┘     └──────────────────┘     └────────────────────────────┘
+```
+
+#### `MetricBatch` struct (conceptual)
+```rust
+struct MetricBatch {
+    resource_metrics: ResourceMetrics,           // pre-allocated
+    scope_metrics: ScopeMetrics,                 // single instrumentation scope
+    metrics: Vec<Metric>,                        // re-used, cleared each scrape
+    // Per-metric-type accumulator arrays
+    gauges: Vec<Gauge>,
+    sums: Vec<Sum>,
+    number_data_points: Vec<NumberDataPoint>,
+    attributes: Vec<KeyValue>,                   // re-used attribute vecs
+}
+```
+
+#### Allocation strategy
+1. On first scrape, allocate with generous capacity (e.g. 256 metrics, 1024 data points).
+2. On subsequent scrapes, **clear** vectors (`.clear()`) without deallocating.
+3. If a scrape exceeds capacity, vectors grow naturally; they won't shrink.
+4. All metric **names** (`cpu.utilization`, `system.memory.usage`, etc.) are `&'static str`.
+5. All attribute **keys** (`cpu`, `state`, `device`, etc.) are `&'static str`.
+6. Attribute **values** use the prost `AnyValue` enum (`IntValue(i64)`, `StringValue(String)`).
+   Dynamic strings (device names, mount points) are the only allocations; these are
+   unavoidable and typically small/short-lived.
+
+---
+
+## 3. CLI Flags
+
+```
+rust-node-exporter [OPTIONS]
+
+OPTIONS:
+  -e, --endpoint <URL>       OTLP/gRPC collector endpoint [default: http://localhost:4317]
+  -i, --interval <SECS>      Collection interval in seconds [default: 15]
+      --timeout <SECS>       Per-collection timeout in seconds [default: 10]
+      --service-name <NAME>  service.name resource attribute [default: hostname]
+      --collectors <LIST>    Comma-separated collector list [default: all]
+                             Options: cpu, loadavg, uptime, meminfo, vmstat,
+                                      netdev, diskstats, filesystem, hwmon
+  -h, --help                 Print help
+  -V, --version              Print version
+```
+
+Implementation: `clap` derive macros (`#[derive(Parser)]`).
+
+---
+
+## 4. OpenTelemetry System Semantic Convention Metric Names
+
+All metrics follow [OTel system semantic conventions](https://github.com/open-telemetry/semantic-conventions/blob/main/docs/system/README.md)
+where defined, with conservative fallbacks for Linux-specific metrics not yet standardized.
+
+### CPU
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.cpu.utilization` | Gauge | 1 | `/proc/stat` | Per-core and aggregate; attribute `cpu="cpuN"` or `cpu="total"` |
+| `system.cpu.time` | Sum (delta) | s | `/proc/stat` | Per-mode breakdown; attribute `state` ∈ {user,nice,system,idle,iowait,irq,softirq,steal} |
+| `system.cpu.physical.count` | Gauge | {cpu} | `/proc/cpuinfo` | Total physical cores |
+| `system.cpu.logical.count` | Gauge | {cpu} | `/proc/cpuinfo` | Total logical CPUs |
+
+### Load Average
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.cpu.load_average.1m` | Gauge | 1 | `/proc/loadavg` | 1-minute load average |
+| `system.cpu.load_average.5m` | Gauge | 1 | `/proc/loadavg` | 5-minute load average |
+| `system.cpu.load_average.15m` | Gauge | 1 | `/proc/loadavg` | 15-minute load average |
+
+### Uptime
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.uptime` | Gauge | s | `/proc/uptime` | System uptime in seconds |
+
+### Memory (meminfo)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.memory.usage` | Gauge | By | `/proc/meminfo` | Used memory; attribute `state` ∈ {total,free,available,used,cached,buffers} |
+| `system.memory.utilization` | Gauge | 1 | `/proc/meminfo` | Fraction of memory used (used/total) |
+| `system.memory.swap.usage` | Gauge | By | `/proc/meminfo` | Swap usage; attribute `state` ∈ {total,free,used} |
+
+### VMStat (paging / swapping)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.paging.operations` | Sum (delta) | {ops} | `/proc/vmstat` | Paging ops; attribute `direction` ∈ {in,out} |
+| `system.paging.faults` | Sum (delta) | {faults} | `/proc/vmstat` | Page faults; attribute `type` ∈ {major,minor} |
+
+### Network (net/dev)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.network.io` | Sum (delta) | By | `/proc/net/dev` | Bytes; attribute `device`, `direction` ∈ {transmit,receive} |
+| `system.network.packets` | Sum (delta) | {packets} | `/proc/net/dev` | Packets; attribute `device`, `direction` |
+| `system.network.errors` | Sum (delta) | {errors} | `/proc/net/dev` | Errors; attribute `device`, `direction` |
+| `system.network.dropped` | Sum (delta) | {packets} | `/proc/net/dev` | Drops; attribute `device`, `direction` |
+
+### Disk I/O (diskstats)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.disk.io` | Sum (delta) | By | `/proc/diskstats` | Bytes read/written; attribute `device`, `direction` |
+| `system.disk.operations` | Sum (delta) | {ops} | `/proc/diskstats` | I/O ops; attribute `device`, `direction` |
+| `system.disk.io_time` | Sum (delta) | ms | `/proc/diskstats` | Time spent on I/O; attribute `device` |
+| `system.disk.pending_operations` | Gauge | {ops} | `/proc/diskstats` | In-flight I/O; attribute `device` |
+
+### Filesystem (statvfs)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.filesystem.usage` | Gauge | By | `/proc/mounts` + `statvfs(2)` | Bytes used/free/total; attribute `device`, `mountpoint`, `fstype` |
+| `system.filesystem.inodes.usage` | Gauge | {inodes} | `statvfs(2)` | Inodes used/free/total; attribute `device`, `mountpoint`, `fstype` |
+| `system.filesystem.utilization` | Gauge | 1 | `statvfs(2)` | Fraction used (used/total); attribute `device`, `mountpoint`, `fstype` |
+
+### HWMon Sensors (thermal / fan / voltage)
+| Metric | Type | Unit | `/sys` source | Notes |
+|---|---|---|---|---|
+| `system.physical_entity.temperature` | Gauge | Cel | `/sys/class/hwmon/hwmonN/temp*_input` | Attribute `sensor`, `chip` |
+| `system.physical_entity.fan_speed` | Gauge | RPM | `/sys/class/hwmon/hwmonN/fan*_input` | Attribute `sensor`, `chip` |
+| `system.physical_entity.voltage` | Gauge | V | `/sys/class/hwmon/hwmonN/in*_input` | Attribute `sensor`, `chip` |
+
+---
+
+## 5. Graceful SIGINT Shutdown Contract
+
+- Use `tokio::signal::ctrl_c()` to await SIGINT (or SIGTERM via `tokio::signal::unix::signal`).
+- On signal receipt:
+  1. Stop the collection timer.
+  2. Run one final scrape + export (best-effort flush).
+  3. Drop the gRPC client (which closes the HTTP/2 connection cleanly).
+  4. Exit with code 0.
+- **No dummy TCP connect hack.** The shutdown is purely signal-driven.
+- Compatible with systemd `KillSignal=SIGINT` — systemd sends SIGINT, we catch it, clean
+  shutdown within `TimeoutStopSec`.
+
+### Shutdown sequence
+```
+tokio::select! {
+    _ = collection_loop => { /* normal exit */ }
+    _ = ctrl_c() => {
+        tracing::info!("SIGINT received, shutting down...");
+        // final scrape + export
+        // drop client
+    }
+}
+```
+
+---
+
+## 6. Explicit Exclusions
+
+| Excluded | Reason |
+|---|---|
+| **Prometheus HTTP server** | OTLP/gRPC-only design; no `/metrics` endpoint |
+| **Prometheus text format** | Binary protobuf only; no text exposition format |
+| **`libsensors` FFI/bindgen** | Use pure `/sys/class/hwmon`; no C library linkage |
+| **NZXT Kraken / `hidapi`** | Vendor-specific USB HID not in scope |
+| **`udev`** | Not needed; `/sys/class/hwmon` is stable without udev events |
+| **`opentelemetry` / `opentelemetry_sdk`** | Only proto types + tonic client; no SDK layers |
+| **HTTP/1.1 or HTTP/JSON OTLP** | gRPC binary transport only |
