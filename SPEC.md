@@ -109,7 +109,7 @@ OPTIONS:
                              Options: cpu, loadavg, uptime, meminfo, vmstat,
                                       netdev, diskstats, filesystem, hwmon,
                                       netstat, sockstat, kernel_stat, timex,
-                                      pressure
+                                      pressure, filefd, entropy
   -h, --help                 Print help
   -V, --version              Print version
 ```
@@ -221,6 +221,16 @@ where defined, with conservative fallbacks for Linux-specific metrics not yet st
 |---|---|---|---|---|
 | `system.pressure.avg` | Gauge | 1 | `/proc/pressure/{cpu,memory,io}` | Average fraction of time tasks were stalled; attributes `resource` ∈ {cpu,memory,io}, `mode` ∈ {some,full}, `window` ∈ {10s,60s,300s} |
 | `system.pressure.total` | Sum (cumulative) | us | `/proc/pressure/{cpu,memory,io}` | Cumulative time tasks were stalled; attributes `resource`, `mode` |
+
+### File Descriptors (file-nr)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.file.descriptors` | Gauge | {fds} | `/proc/sys/fs/file-nr` | File descriptor counts; attribute `state` ∈ {allocated,unused,max} |
+
+### Entropy (CRNG)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.entropy.available` | Gauge | bit | `/proc/sys/kernel/random/entropy_avail` | Available entropy in bits |
 
 ---
 

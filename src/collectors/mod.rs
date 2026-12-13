@@ -3,6 +3,8 @@ use std::collections::HashSet;
 
 mod cpu;
 mod diskstats;
+mod entropy;
+mod filefd;
 mod filesystem;
 mod hwmon;
 mod kernel_stat;
@@ -33,6 +35,8 @@ pub const ALL_COLLECTORS: &[&str] = &[
     "kernel_stat",
     "timex",
     "pressure",
+    "filefd",
+    "entropy",
 ];
 
 /// Parse a comma-separated collector list. Returns "all" expanded.
@@ -90,6 +94,12 @@ pub fn collect(enabled: &HashSet<&str>, batch: &mut MetricBatch, cpu: &mut CpuCo
     }
     if enabled.contains("pressure") {
         pressure::collect(batch);
+    }
+    if enabled.contains("filefd") {
+        filefd::collect(batch);
+    }
+    if enabled.contains("entropy") {
+        entropy::collect(batch);
     }
 }
 
