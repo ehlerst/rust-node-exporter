@@ -108,7 +108,8 @@ OPTIONS:
       --collectors <LIST>    Comma-separated collector list [default: all]
                              Options: cpu, loadavg, uptime, meminfo, vmstat,
                                       netdev, diskstats, filesystem, hwmon,
-                                      netstat, sockstat, kernel_stat, timex
+                                      netstat, sockstat, kernel_stat, timex,
+                                      pressure
   -h, --help                 Print help
   -V, --version              Print version
 ```
@@ -214,6 +215,12 @@ where defined, with conservative fallbacks for Linux-specific metrics not yet st
 | `system.physical_entity.temperature` | Gauge | Cel | `/sys/class/hwmon/hwmonN/temp*_input` | Attribute `sensor`, `chip` |
 | `system.physical_entity.fan_speed` | Gauge | RPM | `/sys/class/hwmon/hwmonN/fan*_input` | Attribute `sensor`, `chip` |
 | `system.physical_entity.voltage` | Gauge | V | `/sys/class/hwmon/hwmonN/in*_input` | Attribute `sensor`, `chip` |
+
+### Pressure Stall Information (PSI)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.pressure.avg` | Gauge | 1 | `/proc/pressure/{cpu,memory,io}` | Average fraction of time tasks were stalled; attributes `resource` ∈ {cpu,memory,io}, `mode` ∈ {some,full}, `window` ∈ {10s,60s,300s} |
+| `system.pressure.total` | Sum (cumulative) | us | `/proc/pressure/{cpu,memory,io}` | Cumulative time tasks were stalled; attributes `resource`, `mode` |
 
 ---
 
