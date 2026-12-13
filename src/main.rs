@@ -37,7 +37,7 @@ struct Cli {
     /// Comma-separated wildcard patterns to exclude from filesystem metrics; a
     /// mount is skipped when its device or mountpoint matches (* = any characters,
     /// empty string disables filtering)
-    #[arg(long, default_value = "*loop*,*snap*")]
+    #[arg(long, default_value = "*loop*,*snap*,/run/user/*,/sys/*")]
     exclude_mounts: String,
 }
 

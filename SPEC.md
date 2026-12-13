@@ -121,7 +121,7 @@ OPTIONS:
                              (e.g. *loop* matches /dev/loop0, tmp* is a
                              prefix match, *.snap is a suffix match);
                              empty string disables filtering
-                             [default: *loop*,*snap*]
+                             [default: *loop*,*snap*,/run/user/*,/sys/*]
   -h, --help                 Print help
   -V, --version              Print version
 ```

@@ -245,6 +245,9 @@ fn is_pseudo_fs(fstype: &str) -> bool {
             | "mqueue"
             | "rpc_pipefs"
             | "binfmt_misc"
+            | "efivarfs"
+            | "fuse.gvfsd-fuse"
+            | "fuse.portal"
     )
 }
 
@@ -324,9 +327,13 @@ tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime 0 0
         assert!(is_pseudo_fs("proc"));
         assert!(is_pseudo_fs("tmpfs"));
         assert!(is_pseudo_fs("cgroup2"));
+        assert!(is_pseudo_fs("efivarfs"));
+        assert!(is_pseudo_fs("fuse.gvfsd-fuse"));
+        assert!(is_pseudo_fs("fuse.portal"));
         assert!(!is_pseudo_fs("ext4"));
         assert!(!is_pseudo_fs("xfs"));
         assert!(!is_pseudo_fs("btrfs"));
+        assert!(!is_pseudo_fs("fuse"));
     }
 
     #[test]
@@ -373,7 +380,7 @@ tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime 0 0
 
     #[test]
     fn test_mount_excluded_default_patterns() {
-        let default = "*loop*,*snap*";
+        let default = "*loop*,*snap*,/run/user/*,/sys/*";
         // Device match
         assert!(mount_excluded("/dev/loop0", "/snap/core20/1234", default));
         assert!(mount_excluded("/dev/loop12", "/some/mount", default));
@@ -382,6 +389,18 @@ tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime 0 0
         assert!(mount_excluded(
             "/dev/ram0",
             "/var/lib/snapd/snaps/foo.snap",
+            default
+        ));
+        // Per-user runtime and kernel pseudo mountpoints
+        assert!(mount_excluded(
+            "fuse.gvfsd-fuse",
+            "/run/user/1000/gvfs",
+            default
+        ));
+        assert!(mount_excluded("fuse.portal", "/run/user/1000/doc", default));
+        assert!(mount_excluded(
+            "efivarfs",
+            "/sys/firmware/efi/efivars",
             default
         ));
         // Neither matches: kept
