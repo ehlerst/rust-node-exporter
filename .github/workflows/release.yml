@@ -6,39 +6,163 @@ on:
   workflow_dispatch:
 
 env:
-  CARGO: cargo
   BINARY_NAME: rust-node-exporter
+  DEB_PACKAGE: rust-node-exporter
 
 jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-gnu
+            cc: ""
+            cross_pkgs: ""
+            continue-on-error: false
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            cc: aarch64-linux-gnu-gcc
+            cross_pkgs: gcc-aarch64-linux-gnu
+            continue-on-error: false
+          - arch: armhf
+            target: armv7-unknown-linux-gnueabihf
+            cc: arm-linux-gnueabihf-gcc
+            cross_pkgs: gcc-arm-linux-gnueabihf
+            continue-on-error: false
+          - arch: armel
+            target: arm-unknown-linux-gnueabihf
+            cc: arm-linux-gnueabihf-gcc
+            cross_pkgs: gcc-arm-linux-gnueabihf
+            continue-on-error: true
+    continue-on-error: ${{ matrix.continue-on-error }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler dpkg-dev
+          if [ -n "${{ matrix.cross_pkgs }}" ]; then
+            sudo apt-get install -y ${{ matrix.cross_pkgs }}
+          fi
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: |
+          if [ -n "${{ matrix.cc }}" ]; then
+            TARGET_UPPER=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
+            export "CARGO_TARGET_${TARGET_UPPER}_LINKER=${{ matrix.cc }}"
+          fi
+          cargo build --release --target ${{ matrix.target }}
+
+      - name: Strip binary
+        run: |
+          BINARY="target/${{ matrix.target }}/release/$BINARY_NAME"
+          if [ -n "${{ matrix.cc }}" ]; then
+            STRIP_TOOL="${{ matrix.cc }}-strip"
+          else
+            STRIP_TOOL="strip"
+          fi
+          "$STRIP_TOOL" "$BINARY"
+
+      - name: Package .deb
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
+            VERSION="0.0.0"
+          fi
+
+          DEB_ROOT="deb-root"
+          mkdir -p "$DEB_ROOT/DEBIAN"
+          mkdir -p "$DEB_ROOT/usr/local/bin"
+          mkdir -p "$DEB_ROOT/etc/systemd/system"
+
+          cp "target/${{ matrix.target }}/release/$BINARY_NAME" "$DEB_ROOT/usr/local/bin/"
+          cp "systemd/rust-node-exporter.service" "$DEB_ROOT/etc/systemd/system/"
+
+          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
+          Package: $DEB_PACKAGE
+          Version: $VERSION
+          Architecture: ${{ matrix.arch }}
+          Maintainer: ${GITHUB_ACTOR} <${GITHUB_ACTOR}@users.noreply.github.com>
+          Description: Minimal OTLP/gRPC-only Linux node exporter
+          Depends: systemd
+          Section: utils
+          Priority: optional
+          Homepage: https://github.com/${GITHUB_REPOSITORY}
+          EOF
+
+          echo "/etc/systemd/system/rust-node-exporter.service" > "$DEB_ROOT/DEBIAN/conffiles"
+
+          cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          systemctl daemon-reload || true
+          systemctl enable rust-node-exporter.service || true
+          exit 0
+          EOF
+          chmod 755 "$DEB_ROOT/DEBIAN/postinst"
+
+          cat > "$DEB_ROOT/DEBIAN/prerm" <<'EOF'
+          #!/bin/sh
+          set -e
+          systemctl stop rust-node-exporter.service 2>/dev/null || true
+          systemctl disable rust-node-exporter.service 2>/dev/null || true
+          exit 0
+          EOF
+          chmod 755 "$DEB_ROOT/DEBIAN/prerm"
+
+          DEB_FILE="${DEB_PACKAGE}_${VERSION}_${{ matrix.arch }}.deb"
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" "$DEB_FILE"
+
+      - name: Package tarball
+        run: |
+          REF_NAME="${GITHUB_REF_NAME}"
+          ARCHIVE="${BINARY_NAME}-${REF_NAME}-${{ matrix.target }}.tar.gz"
+          tar -czf "$ARCHIVE" -C "target/${{ matrix.target }}/release" "$BINARY_NAME"
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: |
+            ${DEB_PACKAGE}_*_${{ matrix.arch }}.deb
+            ${BINARY_NAME}-*-${{ matrix.target }}.tar.gz
+            ${BINARY_NAME}-*-${{ matrix.target }}.tar.gz.sha256
+
   release:
     runs-on: ubuntu-latest
+    needs: build
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install protobuf-compiler
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Build release binary
-        run: $CARGO build --release
-
-      - name: Strip binary
-        run: strip target/release/$BINARY_NAME
-
-      - name: Package tarball
+      - name: List artifacts
         run: |
-          ARCHIVE="${BINARY_NAME}-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz"
-          tar -czf "$ARCHIVE" -C target/release "$BINARY_NAME"
-          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
-          echo "ARCHIVE=$ARCHIVE" >> $GITHUB_ENV
+          find artifacts/ -type f \( -name "*.deb" -o -name "*.tar.gz" -o -name "*.sha256" \) | sort
 
-      - name: Upload to GitHub Release
+      - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            ${{ env.ARCHIVE }}
-            ${{ env.ARCHIVE }}.sha256
+            artifacts/*.deb
+            artifacts/*.tar.gz
+            artifacts/*.sha256
+          draft: ${{ github.event_name == 'workflow_dispatch' }}
+          fail_on_unmatched_files: false
