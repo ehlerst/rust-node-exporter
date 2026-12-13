@@ -37,7 +37,10 @@ Options:
   -i, --interval <INTERVAL>          Collection interval in seconds [default: 30]
       --timeout <TIMEOUT>            Per-collection timeout in seconds [default: 10]
       --service-name <SERVICE_NAME>  service.name resource attribute (defaults to hostname)
-      --collectors <COLLECTORS>      Comma-separated list of collectors: cpu,loadavg,uptime,meminfo,vmstat,netdev,diskstats,filesystem,hwmon [default: all]
+      --collectors <COLLECTORS>      Comma-separated list of collectors [default: all]
+      --exclude-devices <PATTERNS>   Comma-separated device name patterns to exclude
+                                     from diskstats (trailing * = prefix match)
+                                     [default: loop*]
   -h, --help                         Print help
   -V, --version                      Print version
 ```
