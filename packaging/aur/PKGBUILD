@@ -6,7 +6,7 @@
 
 pkgname=rust-node-exporter-bin
 _pkgname=rust-node-exporter
-pkgver=0.2.3
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Minimal OTLP/gRPC-only Linux node exporter"
 arch=('x86_64' 'aarch64')
@@ -18,16 +18,16 @@ source=(
 )
 install="${pkgname}.install"
 
-# Hashes taken from the official v0.2.3 GitHub Release .sha256 files
-# (https://github.com/ehlerst/rust-node-exporter/releases/tag/v0.2.3).
+# Hashes taken from the official v0.3.0 GitHub Release .sha256 files
+# (https://github.com/ehlerst/rust-node-exporter/releases/tag/v0.3.0).
 # Only the hash for the currently building architecture is valid for
 # source element 1; pick it based on ${arch}.
 case "${arch}" in
     x86_64)
-        _tarball_hash='8a50b7db6827e4286cf5dd4e3257ad7df4c82191375cb0cdce41a5be611ad1a4'
+        _tarball_hash='d91da0f6448b545a5c7045f5be2c595942910c89a306672b3a47bb6530008da7'
         ;;
     aarch64)
-        _tarball_hash='48a48e48cc5c466dffaa0245be18203218d9318f0ddab878f5d5e47afb2b8eab'
+        _tarball_hash='f9ae4fe45e1173e8a67919a647749813bdff1898d2f7e86fc2d726d42eede183'
         ;;
     *)
         echo "Unsupported arch: ${arch}" >&2
