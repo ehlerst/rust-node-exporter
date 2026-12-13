@@ -8,6 +8,8 @@ mod hwmon;
 mod loadavg;
 mod meminfo;
 mod netdev;
+mod netstat;
+mod sockstat;
 mod vmstat;
 
 pub use cpu::CpuCollector;
@@ -23,6 +25,8 @@ pub const ALL_COLLECTORS: &[&str] = &[
     "diskstats",
     "filesystem",
     "hwmon",
+    "netstat",
+    "sockstat",
 ];
 
 /// Parse a comma-separated collector list. Returns "all" expanded.
@@ -65,6 +69,12 @@ pub fn collect(enabled: &HashSet<&str>, batch: &mut MetricBatch, cpu: &mut CpuCo
     }
     if enabled.contains("hwmon") {
         hwmon::collect(batch);
+    }
+    if enabled.contains("netstat") {
+        netstat::collect(batch);
+    }
+    if enabled.contains("sockstat") {
+        sockstat::collect(batch);
     }
 }
 
