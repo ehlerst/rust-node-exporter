@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>rust-node-exporter — minimal OTLP/gRPC Linux node exporter</title>
+  <meta name="description" content="A minimal, maximum-efficiency Linux node exporter that pushes metrics only via OTLP/gRPC. No Prometheus, no libsensors, no bloat.">
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='28' font-size='28'>🦀</text></svg>">
+</head>
+<body>
+
+<header class="hero">
+  <div class="container">
+    <div class="hero-badge">v0.1.0</div>
+    <h1>rust-node-exporter</h1>
+    <p class="hero-subtitle">A minimal, maximum-efficiency Linux node exporter.<br>OTLP/gRPC only. Zero bloat.</p>
+    <div class="hero-stats">
+      <div class="stat">
+        <span class="stat-value">2.7 MiB</span>
+        <span class="stat-label">Stripped binary</span>
+      </div>
+      <div class="stat">
+        <span class="stat-value">~4.4 MiB</span>
+        <span class="stat-label">Steady-state RSS</span>
+      </div>
+      <div class="stat">
+        <span class="stat-value">0</span>
+        <span class="stat-label">Prometheus deps</span>
+      </div>
+      <div class="stat">
+        <span class="stat-value">0</span>
+        <span class="stat-label">C FFI deps</span>
+      </div>
+    </div>
+    <div class="hero-cta">
+      <a href="#quickstart" class="btn btn-primary">Quickstart</a>
+      <a href="https://github.com/t-ehlers/rust-node-exporter" class="btn btn-secondary">GitHub →</a>
+    </div>
+  </div>
+</header>
+
+<nav class="nav">
+  <div class="container">
+    <a href="#architecture">Architecture</a>
+    <a href="#metrics">Metrics</a>
+    <a href="#cli">CLI</a>
+    <a href="#systemd">systemd</a>
+    <a href="#otelcol">OTel Config</a>
+    <a href="#quickstart">Quickstart</a>
+  </div>
+</nav>
+
+<main class="container">
+
+<section id="architecture">
+  <h2>Architecture</h2>
+  <div class="arch-diagram">
+    <svg viewBox="0 0 720 300" xmlns="http://www.w3.org/2000/svg" class="arch-svg">
+      <defs>
+        <marker id="arrow" markerWidth="10" markerHeight="7" refX="10" refY="3.5" orient="auto">
+          <polygon points="0 0, 10 3.5, 0 7" fill="var(--accent)"/>
+        </marker>
+        <linearGradient id="boxGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--surface-2)"/>
+          <stop offset="100%" stop-color="var(--surface)"/>
+        </linearGradient>
+      </defs>
+
+      <!-- /proc & /sys -->
+      <rect x="20" y="110" width="140" height="80" rx="6" fill="url(#boxGrad)" stroke="var(--border)" stroke-width="1.5"/>
+      <text x="90" y="145" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="600">/proc &amp; /sys</text>
+      <text x="90" y="165" text-anchor="middle" fill="var(--muted)" font-size="11">stat, meminfo, loadavg</text>
+      <text x="90" y="180" text-anchor="middle" fill="var(--muted)" font-size="11">net/dev, diskstats, hwmon</text>
+
+      <!-- Collectors -->
+      <rect x="230" y="20" width="140" height="80" rx="6" fill="url(#boxGrad)" stroke="var(--border)" stroke-width="1.5"/>
+      <text x="300" y="55" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="600">cpu collector</text>
+      <text x="300" y="72" text-anchor="middle" fill="var(--muted)" font-size="11">system.cpu.*</text>
+
+      <rect x="230" y="115" width="140" height="80" rx="6" fill="url(#boxGrad)" stroke="var(--border)" stroke-width="1.5"/>
+      <text x="300" y="150" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="600">meminfo collector</text>
+      <text x="300" y="167" text-anchor="middle" fill="var(--muted)" font-size="11">system.memory.*</text>
+
+      <rect x="230" y="210" width="140" height="70" rx="6" fill="url(#boxGrad)" stroke="var(--border)" stroke-width="1.5"/>
+      <text x="300" y="242" text-anchor="middle" fill="var(--muted)" font-size="11">… 7 more collectors</text>
+      <text x="300" y="258" text-anchor="middle" fill="var(--muted)" font-size="11">loadavg, uptime, vmstat, …</text>
+
+      <!-- MetricBatch -->
+      <rect x="440" y="110" width="140" height="80" rx="6" fill="url(#boxGrad)" stroke="var(--border)" stroke-width="1.5"/>
+      <text x="510" y="145" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="600">MetricBatch</text>
+      <text x="510" y="165" text-anchor="middle" fill="var(--muted)" font-size="11">Pre-allocated, reusable</text>
+      <text x="510" y="180" text-anchor="middle" fill="var(--muted)" font-size="11">Zero String allocs</text>
+
+      <!-- OTLP Exporter -->
+      <rect x="650" y="110" width="60" height="80" rx="6" fill="url(#boxGrad)" stroke="var(--border)" stroke-width="1.5"/>
+      <text x="680" y="145" text-anchor="middle" fill="var(--fg)" font-size="11" font-weight="600">OTLP</text>
+      <text x="680" y="165" text-anchor="middle" fill="var(--muted)" font-size="10">gRPC</text>
+
+      <!-- Arrows -->
+      <line x1="160" y1="150" x2="228" y2="60" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#arrow)"/>
+      <line x1="160" y1="150" x2="228" y2="150" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#arrow)"/>
+      <line x1="160" y1="150" x2="228" y2="245" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+      <line x1="370" y1="60" x2="438" y2="130" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#arrow)"/>
+      <line x1="370" y1="150" x2="438" y2="150" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#arrow)"/>
+      <line x1="370" y1="245" x2="438" y2="170" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+      <line x1="580" y1="150" x2="648" y2="150" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+      <!-- Labels -->
+      <text x="510" y="230" text-anchor="middle" fill="var(--accent)" font-size="10" font-family="monospace">ExportMetricsServiceRequest</text>
+    </svg>
+  </div>
+  <p class="arch-caption">Data flows from <code>/proc</code> and <code>/sys</code> through typed collectors into a pre-allocated <code>MetricBatch</code>, then out via a single tonic gRPC unary call — no intermediate text format, no per-scrape <code>String</code> allocations.</p>
+</section>
+
+<section id="metrics">
+  <h2>Metrics Reference</h2>
+  <p class="section-desc">All metric names follow the <a href="https://github.com/open-telemetry/semantic-conventions/blob/main/docs/system/README.md">OpenTelemetry system semantic conventions</a> where defined.</p>
+
+  <h3>CPU</h3>
+  <table>
+    <thead><tr><th>Metric</th><th>Type</th><th>Unit</th><th>Source</th><th>Attributes</th></tr></thead>
+    <tbody>
+      <tr><td><code>system.cpu.utilization</code></td><td>Gauge</td><td>1</td><td>/proc/stat</td><td><code>cpu</code></td></tr>
+      <tr><td><code>system.cpu.time</code></td><td>Sum (delta)</td><td>s</td><td>/proc/stat</td><td><code>state</code> ∈ {user,nice,system,idle,iowait,irq,softirq,steal}</td></tr>
+      <tr><td><code>system.cpu.physical.count</code></td><td>Gauge</td><td>{cpu}</td><td>/proc/cpuinfo</td><td>—</td></tr>
+      <tr><td><code>system.cpu.logical.count</code></td><td>Gauge</td><td>{cpu}</td><td>/proc/cpuinfo</td><td>—</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Load Average</h3>
+  <table>
+    <thead><tr><th>Metric</th><th>Type</th><th>Unit</th><th>Source</th><th>Attributes</th></tr></thead>
+    <tbody>
+      <tr><td><code>system.cpu.load_average.1m</code></td><td>Gauge</td><td>1</td><td>/proc/loadavg</td><td>—</td></tr>
+      <tr><td><code>system.cpu.load_average.5m</code></td><td>Gauge</td><td>1</td><td>/proc/loadavg</td><td>—</td></tr>
+      <tr><td><code>system.cpu.load_average.15m</code></td><td>Gauge</td><td>1</td><td>/proc/loadavg</td><td>—</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Uptime</h3>
+  <table>
+    <thead><tr><th>Metric</th><th>Type</th><th>Unit</th><th>Source</th><th>Attributes</th></tr></thead>
+    <tbody>
+      <tr><td><code>system.uptime</code></td><td>Gauge</td><td>s</td><td>/proc/uptime</td><td>—</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Memory</h3>
+  <table>
+    <thead><tr><th>Metric</th><th>Type</th><th>Unit</th><th>Source</th><th>Attributes</th></tr></thead>
+    <tbody>
+      <tr><td><code>system.memory.usage</code></td><td>Gauge</td><td>By</td><td>/proc/meminfo</td><td><code>state</code> ∈ {total,free,available,used,cached,buffers}</td></tr>
+      <tr><td><code>system.memory.utilization</code></td><td>Gauge</td><td>1</td><td>/proc/meminfo</td><td>—</td></tr>
+      <tr><td><code>system.memory.swap.usage</code></td><td>Gauge</td><td>By</td><td>/proc/meminfo</td><td><code>state</code> ∈ {total,free,used}</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Paging / VMStat</h3>
+  <table>
+    <thead><tr><th>Metric</th><th>Type</th><th>Unit</th><th>Source</th><th>Attributes</th></tr></thead>
+    <tbody>
+      <tr><td><code>system.paging.operations</code></td><td>Sum (delta)</td><td>{ops}</td><td>/proc/vmstat</td><td><code>direction</code> ∈ {in,out}</td></tr>
+      <tr><td><code>system.paging.faults</code></td><td>Sum (delta)</td><td>{faults}</td><td>/proc/vmstat</td><td><code>type</code> ∈ {major,minor}</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Network</h3>
+  <table>
+    <thead><tr><th>Metric</th><th>Type</th><th>Unit</th><th>Source</th><th>Attributes</th></tr></thead>
+    <tbody>
+      <tr><td><code>system.network.io</code></td><td>Sum (delta)</td><td>By</td><td>/proc/net/dev</td><td><code>device</code>, <code>direction</code> ∈ {transmit,receive}</td></tr>
+      <tr><td><code>system.network.packets</code></td><td>Sum (delta)</td><td>{packets}</td><td>/proc/net/dev</td><td><code>device</code>, <code>direction</code></td></tr>
+      <tr><td><code>system.network.errors</code></td><td>Sum (delta)</td><td>{errors}</td><td>/proc/net/dev</td><td><code>device</code>, <code>direction</code></td></tr>
+      <tr><td><code>system.network.dropped</code></td><td>Sum (delta)</td><td>{packets}</td><td>/proc/net/dev</td><td><code>device</code>, <code>direction</code></td></tr>
+    </tbody>
+  </table>
+
+  <h3>Disk I/O</h3>
+  <table>
+    <thead><tr><th>Metric</th><th>Type</th><th>Unit</th><th>Source</th><th>Attributes</th></tr></thead>
+    <tbody>
+      <tr><td><code>system.disk.io</code></td><td>Sum (delta)</td><td>By</td><td>/proc/diskstats</td><td><code>device</code>, <code>direction</code></td></tr>
+      <tr><td><code>system.disk.operations</code></td><td>Sum (delta)</td><td>{ops}</td><td>/proc/diskstats</td><td><code>device</code>, <code>direction</code></td></tr>
+      <tr><td><code>system.disk.io_time</code></td><td>Sum (delta)</td><td>ms</td><td>/proc/diskstats</td><td><code>device</code></td></tr>
+      <tr><td><code>system.disk.pending_operations</code></td><td>Gauge</td><td>{ops}</td><td>/proc/diskstats</td><td><code>device</code></td></tr>
+    </tbody>
+  </table>
+
+  <h3>Filesystem</h3>
+  <table>
+    <thead><tr><th>Metric</th><th>Type</th><th>Unit</th><th>Source</th><th>Attributes</th></tr></thead>
+    <tbody>
+      <tr><td><code>system.filesystem.usage</code></td><td>Gauge</td><td>By</td><td>/proc/mounts + statvfs(2)</td><td><code>device</code>, <code>mountpoint</code>, <code>fstype</code></td></tr>
+      <tr><td><code>system.filesystem.inodes.usage</code></td><td>Gauge</td><td>{inodes}</td><td>statvfs(2)</td><td><code>device</code>, <code>mountpoint</code>, <code>fstype</code></td></tr>
+      <tr><td><code>system.filesystem.utilization</code></td><td>Gauge</td><td>1</td><td>statvfs(2)</td><td><code>device</code>, <code>mountpoint</code>, <code>fstype</code></td></tr>
+    </tbody>
+  </table>
+
+  <h3>HWMon Sensors</h3>
+  <table>
+    <thead><tr><th>Metric</th><th>Type</th><th>Unit</th><th>Source</th><th>Attributes</th></tr></thead>
+    <tbody>
+      <tr><td><code>system.physical_entity.temperature</code></td><td>Gauge</td><td>Cel</td><td>/sys/class/hwmon</td><td><code>sensor</code>, <code>chip</code></td></tr>
+      <tr><td><code>system.physical_entity.fan_speed</code></td><td>Gauge</td><td>RPM</td><td>/sys/class/hwmon</td><td><code>sensor</code>, <code>chip</code></td></tr>
+      <tr><td><code>system.physical_entity.voltage</code></td><td>Gauge</td><td>V</td><td>/sys/class/hwmon</td><td><code>sensor</code>, <code>chip</code></td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="cli">
+  <h2>CLI Flags</h2>
+  <pre class="code-block"><code>rust-node-exporter [OPTIONS]
+
+OPTIONS:
+  -e, --endpoint &lt;URL&gt;       OTLP/gRPC collector endpoint [default: http://localhost:4317]
+  -i, --interval &lt;SECS&gt;      Collection interval in seconds [default: 15]
+      --timeout &lt;SECS&gt;       Per-collection timeout in seconds [default: 10]
+      --service-name &lt;NAME&gt;  service.name resource attribute (defaults to hostname)
+      --collectors &lt;LIST&gt;    Comma-separated collector list [default: all]
+                             Options: cpu, loadavg, uptime, meminfo, vmstat,
+                                      netdev, diskstats, filesystem, hwmon
+  -h, --help                 Print help
+  -V, --version              Print version</code></pre>
+</section>
+
+<section id="systemd">
+  <h2>systemd Unit</h2>
+  <pre class="code-block"><code>[Unit]
+Description=rust-node-exporter — minimal OTLP/gRPC-only Linux node exporter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rust-node-exporter \
+    --endpoint http://localhost:4317 \
+    --interval 15 \
+    --collectors all
+KillSignal=SIGINT
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+# Hardening — read-only /proc &amp; /sys access only
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target</code></pre>
+</section>
+
+<section id="otelcol">
+  <h2>OpenTelemetry Collector Config</h2>
+  <p class="section-desc">Minimal <code>otelcol</code> config to receive metrics from rust-node-exporter:</p>
+  <pre class="code-block"><code>receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+processors:
+  batch:
+
+exporters:
+  debug:
+    verbosity: basic
+  # Add your preferred exporter (prometheus, otlphttp, …)
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]</code></pre>
+</section>
+
+<section id="quickstart">
+  <h2>Quickstart</h2>
+
+  <h3>Prerequisites</h3>
+  <ul>
+    <li>Rust stable (tested with <code>cargo 1.100.0</code>)</li>
+    <li><code>protobuf-compiler</code> (<code>apt install protobuf-compiler</code>)</li>
+    <li>Linux (reads <code>/proc</code> and <code>/sys</code>)</li>
+  </ul>
+
+  <h3>Build</h3>
+  <pre class="code-block"><code>git clone https://github.com/t-ehlers/rust-node-exporter.git
+cd rust-node-exporter
+~/.cargo/bin/cargo build --release
+# → target/release/rust-node-exporter</code></pre>
+
+  <h3>Run</h3>
+  <pre class="code-block"><code># Default: push to localhost:4317 every 15s
+./target/release/rust-node-exporter
+
+# Custom endpoint and collectors
+./target/release/rust-node-exporter \
+    -e http://otel-collector:4317 \
+    -i 30 \
+    --collectors cpu,meminfo,hwmon</code></pre>
+
+  <h3>Install as systemd service</h3>
+  <pre class="code-block"><code>sudo install -Dm755 target/release/rust-node-exporter /usr/local/bin/rust-node-exporter
+sudo install -Dm644 systemd/rust-node-exporter.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now rust-node-exporter</code></pre>
+
+  <h3>Verify</h3>
+  <p>Check the OTel Collector debug output (or your configured exporter) for metrics like <code>system.cpu.utilization</code>, <code>system.memory.usage</code>, <code>system.uptime</code>, etc.</p>
+</section>
+
+</main>
+
+<footer>
+  <div class="container">
+    <p>rust-node-exporter · <a href="https://github.com/t-ehlers/rust-node-exporter">GitHub</a> · <a href="https://github.com/t-ehlers/rust-node-exporter/blob/main/SPEC.md">SPEC.md</a></p>
+  </div>
+</footer>
+
+</body>
+</html>
