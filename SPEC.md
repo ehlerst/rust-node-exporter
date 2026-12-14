@@ -111,9 +111,17 @@ OPTIONS:
                                       netstat, sockstat, kernel_stat, timex,
                                       pressure, filefd, entropy, cpufreq,
                                       thermal_zone, zfs
-                             Opt-in only (not in 'all'): smart
+                             Opt-in only (not in 'all'): smart, process
       --smart-interval <SECS>
                              Seconds between smartctl invocations [default: 600]
+      --process-names <PATTERNS>  Comma-separated wildcard patterns of
+                             process names (comm) to monitor with the
+                             opt-in process collector, e.g. systemd*,dockerd;
+                             * matches any run of characters; empty = top N
+                             by total RSS [default: (empty)]
+      --process-top <N>      Number of process groups (by total RSS,
+                             descending) to track when --process-names is
+                             empty [default: 25]
       --exclude-devices <PATTERNS>  Comma-separated device name patterns to
                              exclude from diskstats (trailing * = prefix match)
                              [default: loop*]
@@ -284,6 +292,33 @@ where defined, with conservative fallbacks for Linux-specific metrics not yet st
 | `system.zfs.pool.state` | Gauge | 1 | `/proc/spl/kstat/zfs/<pool>/state` | Pool state (value 1); attributes `pool`, `state` (e.g. `ONLINE`, `DEGRADED`) |
 
 The collector is a graceful no-op when `/proc/spl/kstat/zfs` is absent (ZFS not loaded).
+
+### Process (opt-in only; `--collectors all,process`)
+| Metric | Type | Unit | `/proc` source | Notes |
+|---|---|---|---|---|
+| `system.process.cpu.time` | Sum (cumulative) | s | `/proc/<pid>/stat` | CPU time per process group; attributes `process_name`, `state` ∈ {user,system,user_children,system_children}; clock ticks converted to seconds via USER_HZ |
+| `system.process.memory.usage` | Gauge | By | `/proc/<pid>/status` | VmRSS bytes summed across the PIDs in the group; attribute `process_name` |
+| `system.process.memory.virtual` | Gauge | By | `/proc/<pid>/status` | VmSize bytes summed; attribute `process_name` |
+| `system.process.memory.swap` | Gauge | By | `/proc/<pid>/status` | VmSwap bytes summed; attribute `process_name` |
+| `system.process.disk.io` | Sum (cumulative) | By | `/proc/<pid>/io` | `read_bytes`/`write_bytes` summed; attributes `process_name`, `direction` ∈ {read,write} |
+| `system.process.disk.operations` | Sum (cumulative) | {ops} | `/proc/<pid>/io` | `syscr`/`syscw` summed; attributes `process_name`, `direction` ∈ {read,write} |
+| `system.process.open_file_descriptors` | Gauge | {fds} | `/proc/<pid>/fd` | Directory-entry count summed; attribute `process_name` |
+| `system.process.threads` | Gauge | {threads} | `/proc/<pid>/status` | `Threads` summed; attribute `process_name` |
+| `system.process.count` | Gauge | {processes} | `/proc` scan | Number of PIDs aggregated into the group; attribute `process_name` |
+
+Processes are grouped by a *normalized* name derived from the basename of
+argv[0] in `/proc/<pid>/cmdline`. Firefox, LibreOffice, and
+Chromium/Chrome helper processes are rolled up under canonical names
+(e.g. `"Isolated Web Co"` + `firefox` in argv[0] → `"firefox"`).
+When `/proc/<pid>/cmdline` is empty (kernel threads), the raw `comm`
+value is used as-is. The `pid` is
+intentionally **not** an attribute, so worker processes sharing a name
+produce a single aggregate set of data points. Groups are selected by the
+`--process-names` wildcard patterns; when that flag is empty, the top
+`--process-top` (default 25) groups by aggregated RSS are emitted.
+`/proc/<pid>/io` and `/proc/<pid>/fd` are readable only by the process
+owner (or root); a non-root exporter treats EACCES as a zero contribution
+for that process rather than an error.
 
 ---
 

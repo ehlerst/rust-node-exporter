@@ -1,5 +1,5 @@
 use clap::Parser;
-use rust_node_exporter::collectors::{self, CpuCollector, SmartCollector};
+use rust_node_exporter::collectors::{self, CpuCollector, ProcessCollector, SmartCollector};
 use rust_node_exporter::metrics::MetricBatch;
 use rust_node_exporter::otlp::OtlpExporter;
 use std::time::Duration;
@@ -26,13 +26,26 @@ struct Cli {
     #[arg(long = "service-name")]
     service_name: Option<String>,
 
-    /// Comma-separated list of collectors: btrfs,cpu,loadavg,uptime,meminfo,vmstat,netdev,diskstats,filesystem,hwmon,netstat,sockstat,kernel_stat,timex,pressure,filefd,entropy,cpufreq,thermal_zone,zfs (plus opt-in: smart)
+    /// Comma-separated list of collectors: btrfs,cpu,loadavg,uptime,meminfo,vmstat,netdev,diskstats,filesystem,hwmon,netstat,sockstat,kernel_stat,timex,pressure,filefd,entropy,cpufreq,thermal_zone,zfs (plus opt-in: smart, process)
     #[arg(long, default_value = "all")]
     collectors: String,
 
     /// Interval between smartctl invocations in seconds (0 = every scrape)
     #[arg(long, default_value = "600")]
     smart_interval: u64,
+
+    /// Comma-separated wildcard patterns matched against the *normalized*
+    /// process group name (derived from /proc/<pid>/cmdline argv[0] basename,
+    /// with Firefox/LibreOffice/Chrome helpers rolled up to canonical names;
+    /// falls back to /proc/<pid>/comm when cmdline is empty).
+    /// Empty = top N by total RSS (see --process-top)
+    #[arg(long, default_value = "")]
+    process_names: String,
+
+    /// Number of process groups (by total RSS, descending) to track when
+    /// --process-names is empty
+    #[arg(long, default_value = "25")]
+    process_top: usize,
 
     /// Comma-separated device name patterns to exclude from diskstats (trailing * = prefix match)
     #[arg(long, default_value = "loop*")]
@@ -77,6 +90,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Stateful SMART collector (cached polling, opt-in only)
     let mut smart_collector = SmartCollector::new(Duration::from_secs(cli.smart_interval));
 
+    // Opt-in per-process collector (grouped by comm; only active with
+    // --collectors all,process or --collectors process)
+    let mut process_collector = ProcessCollector::new(&cli.process_names, cli.process_top);
+
     let collection_loop = async {
         let mut ticker = time::interval(interval);
         // Skip immediate first tick — wait the full interval before first scrape
@@ -89,6 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &mut batch,
                 &mut cpu_collector,
                 &mut smart_collector,
+                &mut process_collector,
                 &cli.exclude_devices,
                 &cli.exclude_mounts,
             );
@@ -109,6 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &mut batch,
                 &mut cpu_collector,
                 &mut smart_collector,
+                &mut process_collector,
                 &cli.exclude_devices,
                 &cli.exclude_mounts,
             );

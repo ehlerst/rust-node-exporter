@@ -38,6 +38,13 @@ Options:
       --timeout <TIMEOUT>            Per-collection timeout in seconds [default: 10]
       --service-name <SERVICE_NAME>  service.name resource attribute (defaults to hostname)
       --collectors <COLLECTORS>      Comma-separated list of collectors [default: all]
+                                     (plus opt-in: smart, process)
+      --process-names <PATTERNS>     Comma-separated wildcard patterns of process
+                                     names for the opt-in process collector
+                                     (e.g. systemd*,dockerd); empty = top N by
+                                     total RSS [default: (empty)]
+      --process-top <N>              Process groups (by total RSS) to track when
+                                     --process-names is empty [default: 25]
       --exclude-devices <PATTERNS>   Comma-separated device name patterns to exclude
                                      from diskstats (trailing * = prefix match)
                                      [default: loop*]
