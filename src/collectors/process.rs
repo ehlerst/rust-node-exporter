@@ -444,6 +444,29 @@ pub(crate) fn parse_io(content: &str) -> Option<IoFields> {
     found.then_some(fields)
 }
 
+/// Returns true when `name` matches the per-tab browser helper pattern
+/// "browser <N> tab" or "browser <N> …" where `<N>` is one or more ASCII
+/// digits.  This covers comm / argv[0] values such as `browser 3 tab`,
+/// `browser 13 tab`, `browser 7 tab`, `browser 10 tab`, etc.
+fn is_browser_tab_name(name: &str) -> bool {
+    let rest = match name.strip_prefix("browser ") {
+        Some(r) => r,
+        None => return false,
+    };
+    // Find where the leading digits end.
+    let digits_end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits_end == 0 {
+        return false; // no digits after "browser "
+    }
+    // After the digits, the string must either end or continue with
+    // a space (e.g. " tab", " something").
+    let after = &rest[digits_end..];
+    after.is_empty() || after.starts_with(' ')
+}
+
 /// Simple glob match where `*` matches any run of characters (including
 /// empty). No regex, no character classes.
 pub(crate) fn glob_match(pattern: &str, name: &str) -> bool {
@@ -555,10 +578,11 @@ fn basename(path: &str) -> &str {
 }
 
 /// Normalize a process name from its `/proc/<pid>/comm` and
-/// `/proc/<pid>/cmdline`.  Firefox, LibreOffice, and Chromium/Chrome
-/// helper processes are rolled up under canonical names.  General
-/// binaries use the basename of argv[0] (with cosmetic cleanup); kernel
-/// threads and other processes whose cmdline is empty fall back to comm.
+/// `/proc/<pid>/cmdline`.  Firefox, LibreOffice, Chromium/Chrome, and
+/// per-tab browser helper processes are rolled up under canonical
+/// names.  General binaries use the basename of argv[0] (with cosmetic
+/// cleanup); kernel threads and other processes whose cmdline is empty
+/// fall back to comm.
 pub fn normalize_process_name(comm: &str, cmdline_raw: &[u8]) -> String {
     let argv0 = extract_argv0(cmdline_raw);
     let argv0_basename = argv0.map(basename);
@@ -590,6 +614,30 @@ pub fn normalize_process_name(comm: &str, cmdline_raw: &[u8]) -> String {
         && (bn == "chrome" || bn == "chromium" || bn == "chromium-browser")
     {
         return "chrome".to_string();
+    }
+
+    // ── Browser per-tab helpers ──────────────────────────────
+    // Fold "browser <N> tab" (and similar) into "browser" so
+    // individual tabs never create separate time series.
+    if is_browser_tab_name(comm) {
+        return "browser".to_string();
+    }
+    if let Some(bn) = argv0_basename
+        && is_browser_tab_name(bn)
+    {
+        return "browser".to_string();
+    }
+    // Also fold generic "tab" / "Web Content" helpers when the
+    // cmdline points to a known browser.
+    if (comm == "tab" || comm == "Web Content")
+        && argv0.is_some_and(|a| {
+            a.contains("browser")
+                || a.contains("firefox")
+                || a.contains("chrome")
+                || a.contains("chromium")
+        })
+    {
+        return "browser".to_string();
     }
 
     // ── General case ─────────────────────────────────────────
@@ -1743,6 +1791,286 @@ cancelled_write_bytes: 0
         let counts = metric_points(&req, "system.process.count").unwrap();
         assert_eq!(counts.len(), 1);
         assert!(find_point(counts, &[("process_name", "kworker/0:1")]).is_some());
+    }
+
+    // ---------------------------------------------------------------
+    // is_browser_tab_name
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn test_is_browser_tab_name_exact() {
+        assert!(is_browser_tab_name("browser 3 tab"));
+        assert!(is_browser_tab_name("browser 13 tab"));
+        assert!(is_browser_tab_name("browser 7 tab"));
+        assert!(is_browser_tab_name("browser 10 tab"));
+        // digits-only suffix
+        assert!(is_browser_tab_name("browser 42"));
+        // digits + space + any word
+        assert!(is_browser_tab_name("browser 1 something"));
+    }
+
+    #[test]
+    fn test_is_browser_tab_name_negative() {
+        // No digits after "browser "
+        assert!(!is_browser_tab_name("browser tab"));
+        assert!(!is_browser_tab_name("browser"));
+        // Not starting with "browser "
+        assert!(!is_browser_tab_name("mybrowser 3 tab"));
+        assert!(!is_browser_tab_name("firefox"));
+        assert!(!is_browser_tab_name(""));
+    }
+
+    // ---------------------------------------------------------------
+    // normalize_process_name — browser tab folding
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn test_normalize_browser_tab_comm() {
+        // comm = "browser 3 tab" with a browser cmdline
+        assert_eq!(
+            normalize_process_name("browser 3 tab", &cmdline(&["/usr/bin/browser", "3"])),
+            "browser"
+        );
+        assert_eq!(
+            normalize_process_name("browser 13 tab", &cmdline(&["/usr/bin/browser", "13"])),
+            "browser"
+        );
+        assert_eq!(
+            normalize_process_name("browser 7 tab", &cmdline(&["/usr/bin/browser", "7"])),
+            "browser"
+        );
+    }
+
+    #[test]
+    fn test_normalize_browser_tab_argv0() {
+        // argv[0] basename matches the browser <N> tab pattern
+        assert_eq!(
+            normalize_process_name(
+                "browser",
+                &cmdline(&["/usr/lib/browser/browser 3 tab", "--tab=3"])
+            ),
+            "browser"
+        );
+    }
+
+    #[test]
+    fn test_normalize_tab_helper() {
+        // comm = "tab" with a generic browser in cmdline (not firefox/chrome)
+        assert_eq!(
+            normalize_process_name("tab", &cmdline(&["/usr/bin/browser", "--type=tab"])),
+            "browser"
+        );
+        // comm = "tab" with chrome in cmdline — the more specific Chrome
+        // check runs first and wins.
+        assert_eq!(
+            normalize_process_name(
+                "tab",
+                &cmdline(&["/opt/google/chrome/chrome", "--type=renderer"])
+            ),
+            "chrome"
+        );
+    }
+
+    #[test]
+    fn test_normalize_web_content_helper() {
+        // comm = "Web Content" with firefox in cmdline — the more specific
+        // Firefox check (argv[0] basename = "firefox") runs first and wins.
+        assert_eq!(
+            normalize_process_name(
+                "Web Content",
+                &cmdline(&["/usr/lib/firefox/firefox", "-contentproc"])
+            ),
+            "firefox"
+        );
+        // comm = "Web Content" with a generic browser in cmdline —
+        // falls through to the browser tab folding.
+        assert_eq!(
+            normalize_process_name(
+                "Web Content",
+                &cmdline(&["/usr/lib/my-browser/browser", "--type=renderer"])
+            ),
+            "browser"
+        );
+    }
+
+    #[test]
+    fn test_normalize_tab_without_browser_cmdline_not_folded() {
+        // comm = "tab" but cmdline does NOT point to a browser —
+        // should fall through to the general case (basename of argv[0]).
+        let name = normalize_process_name("tab", &cmdline(&["/usr/bin/something-else"]));
+        assert_eq!(name, "something-else");
+    }
+
+    // ---------------------------------------------------------------
+    // Browser tab aggregation fixture + integration test
+    // ---------------------------------------------------------------
+
+    const STAT_BROWSER_300: &str =
+        "300 (browser 3 tab) S 1 1 1 0 -1 4194304 80 0 0 0 40 8 0 0 2 0 0 40000 0 0\n";
+    const STAT_BROWSER_301: &str =
+        "301 (browser 13 tab) S 1 1 1 0 -1 4194304 50 0 0 0 30 6 0 0 2 0 0 30000 0 0\n";
+    const STAT_BROWSER_302: &str =
+        "302 (browser 7 tab) S 1 1 1 0 -1 4194304 60 0 0 0 35 7 0 0 2 0 0 35000 0 0\n";
+
+    /// Build a fixture tree exercising browser per-tab helper normalization.
+    ///
+    /// ```text
+    /// 300/   browser 3 tab   + browser cmdline
+    /// 301/   browser 13 tab  + browser cmdline
+    /// 302/   browser 7 tab   + browser cmdline
+    /// ```
+    fn browser_fixture_tree(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("rne-process-browser-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        fn write(root: &Path, rel: &str, content: &str) {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, content).unwrap();
+        }
+
+        fn write_bytes(root: &Path, rel: &str, content: &[u8]) {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, content).unwrap();
+        }
+
+        // pid 300 — browser 3 tab
+        write(&root, "300/comm", "browser 3 tab\n");
+        write_bytes(&root, "300/cmdline", &cmdline(&["/usr/bin/browser", "3"]));
+        write(&root, "300/stat", STAT_BROWSER_300);
+        write(
+            &root,
+            "300/status",
+            "Name:\tbrowser 3 tab\nVmSize:\t  80000 kB\nVmRSS:\t  40000 kB\nVmSwap:\t      0 kB\nThreads:\t2\n",
+        );
+        write(
+            &root,
+            "300/io",
+            "read_bytes: 1000\nwrite_bytes: 500\nsyscr: 10\nsyscw: 5\n",
+        );
+
+        // pid 301 — browser 13 tab
+        write(&root, "301/comm", "browser 13 tab\n");
+        write_bytes(&root, "301/cmdline", &cmdline(&["/usr/bin/browser", "13"]));
+        write(&root, "301/stat", STAT_BROWSER_301);
+        write(
+            &root,
+            "301/status",
+            "Name:\tbrowser 13 tab\nVmSize:\t  60000 kB\nVmRSS:\t  30000 kB\nVmSwap:\t      0 kB\nThreads:\t2\n",
+        );
+        write(
+            &root,
+            "301/io",
+            "read_bytes: 800\nwrite_bytes: 400\nsyscr: 8\nsyscw: 4\n",
+        );
+
+        // pid 302 — browser 7 tab
+        write(&root, "302/comm", "browser 7 tab\n");
+        write_bytes(&root, "302/cmdline", &cmdline(&["/usr/bin/browser", "7"]));
+        write(&root, "302/stat", STAT_BROWSER_302);
+        write(
+            &root,
+            "302/status",
+            "Name:\tbrowser 7 tab\nVmSize:\t  70000 kB\nVmRSS:\t  35000 kB\nVmSwap:\t      0 kB\nThreads:\t2\n",
+        );
+        write(
+            &root,
+            "302/io",
+            "read_bytes: 900\nwrite_bytes: 450\nsyscr: 9\nsyscw: 5\n",
+        );
+
+        root
+    }
+
+    #[test]
+    fn test_collect_from_browser_tab_aggregation() {
+        // 3 browser tab PIDs — all must normalize to "browser" and
+        // aggregate into a single group with count=3.
+        let root = browser_fixture_tree("agg");
+        let mut batch = MetricBatch::new("test".into());
+        collect_from(&root, &[], 10, 100.0, &mut batch);
+        let req = batch.build_request();
+        drop_tree(&root);
+
+        // Only one group: "browser"
+        let counts = metric_points(&req, "system.process.count").unwrap();
+        assert_eq!(counts.len(), 1);
+        let bc = find_point(counts, &[("process_name", "browser")]).unwrap();
+        approx(point_value(bc), 3.0);
+
+        // CPU time: 40+30+35 user ticks, 8+6+7 system ticks (user_hz=100)
+        let cpu = metric_points(&req, "system.process.cpu.time").unwrap();
+        assert_eq!(cpu.len(), 4); // 1 group × 4 states
+        approx(
+            point_value(
+                find_point(cpu, &[("process_name", "browser"), ("state", "user")]).unwrap(),
+            ),
+            1.05, // (40+30+35)/100
+        );
+        approx(
+            point_value(
+                find_point(cpu, &[("process_name", "browser"), ("state", "system")]).unwrap(),
+            ),
+            0.21, // (8+6+7)/100
+        );
+
+        // Memory RSS: 40000+30000+35000 = 105000 kB
+        let usage = metric_points(&req, "system.process.memory.usage").unwrap();
+        approx(
+            point_value(find_point(usage, &[("process_name", "browser")]).unwrap()),
+            105_000.0 * 1024.0,
+        );
+
+        // Threads: 2+2+2 = 6
+        let threads = metric_points(&req, "system.process.threads").unwrap();
+        approx(
+            point_value(find_point(threads, &[("process_name", "browser")]).unwrap()),
+            6.0,
+        );
+
+        // Disk I/O: read_bytes 1000+800+900 = 2700
+        let disk_io = metric_points(&req, "system.process.disk.io").unwrap();
+        approx(
+            point_value(
+                find_point(
+                    disk_io,
+                    &[("process_name", "browser"), ("direction", "read")],
+                )
+                .unwrap(),
+            ),
+            2700.0,
+        );
+        approx(
+            point_value(
+                find_point(
+                    disk_io,
+                    &[("process_name", "browser"), ("direction", "write")],
+                )
+                .unwrap(),
+            ),
+            1350.0, // 500+400+450
+        );
+    }
+
+    #[test]
+    fn test_collect_from_browser_pattern_match() {
+        // --process-names browser should match the normalized group.
+        let root = browser_fixture_tree("pat");
+        let mut batch = MetricBatch::new("test".into());
+        let patterns: Vec<String> = vec!["browser".into()];
+        collect_from(&root, &patterns, 25, 100.0, &mut batch);
+        let req = batch.build_request();
+        drop_tree(&root);
+
+        let counts = metric_points(&req, "system.process.count").unwrap();
+        assert_eq!(counts.len(), 1);
+        assert!(find_point(counts, &[("process_name", "browser")]).is_some());
     }
 
     #[test]
