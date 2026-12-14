@@ -15,6 +15,7 @@ mod meminfo;
 mod netdev;
 mod netstat;
 mod pressure;
+mod process;
 pub mod smart;
 mod sockstat;
 mod thermal_zone;
@@ -23,6 +24,7 @@ mod vmstat;
 mod zfs;
 
 pub use cpu::CpuCollector;
+pub use process::ProcessCollector;
 pub use smart::SmartCollector;
 
 /// All known collector names.
@@ -78,6 +80,7 @@ pub fn collect(
     batch: &mut MetricBatch,
     cpu: &mut CpuCollector,
     smart: &mut SmartCollector,
+    process: &mut ProcessCollector,
     exclude_devices: &str,
     exclude_mounts: &str,
 ) {
@@ -140,6 +143,9 @@ pub fn collect(
     }
     if enabled.contains("smart") {
         smart.collect(batch);
+    }
+    if enabled.contains("process") {
+        process.collect(batch);
     }
     if enabled.contains("zfs") {
         zfs::collect(batch);
@@ -206,6 +212,23 @@ mod tests {
         assert!(set.contains("cpu"));
         assert!(set.contains("smart"));
         assert_eq!(set.len(), ALL_COLLECTORS.len() + 1);
+    }
+
+    #[test]
+    fn test_parse_collectors_all_plus_process() {
+        // "process" is opt-in only: NOT in ALL_COLLECTORS, but reachable
+        // via "all,process" (expands to all defaults + process).
+        assert!(!ALL_COLLECTORS.contains(&"process"));
+        let set = parse_collectors("all,process");
+        assert!(set.contains("process"));
+        assert_eq!(set.len(), ALL_COLLECTORS.len() + 1);
+    }
+
+    #[test]
+    fn test_parse_collectors_process_only() {
+        let set = parse_collectors("process");
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("process"));
     }
 
     #[test]
