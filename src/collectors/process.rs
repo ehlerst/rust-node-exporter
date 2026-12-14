@@ -5,13 +5,17 @@ use std::path::Path;
 /// Opt-in per-process collector (NOT in `ALL_COLLECTORS`; enable with
 /// `--collectors all,process` or `--collectors process`).
 ///
-/// Reads `/proc/<pid>/{comm,stat,status,io,fd}` and aggregates metrics into
-/// process *groups* keyed by `comm` (the command name). The `pid` is
-/// deliberately not emitted as an attribute: N processes sharing a `comm`
-/// (e.g. worker processes) produce a single set of data points with values
-/// summed across the group. Cardinality is bounded either by the wildcard
-/// patterns in `--process-names` or, when that flag is empty, by the top-N
-/// groups by aggregated RSS (`--process-top`).
+/// Reads `/proc/<pid>/{comm,cmdline,stat,status,io,fd}` and aggregates
+/// metrics into process *groups* keyed by a normalized name derived from
+/// argv[0] of `/proc/<pid>/cmdline` (falling back to `comm` when cmdline is
+/// empty, e.g. kernel threads). Firefox, LibreOffice, and Chromium/Chrome
+/// helper processes are rolled up under canonical names via
+/// `normalize_process_name`. The `pid` is deliberately not emitted as an
+/// attribute: N processes sharing a name (e.g. worker processes) produce a
+/// single set of data points with values summed across the group.
+/// Cardinality is bounded either by the wildcard patterns in
+/// `--process-names` (matched against the normalized name) or, when that
+/// flag is empty, by the top-N groups by aggregated RSS (`--process-top`).
 pub struct ProcessCollector {
     patterns: Vec<String>,
     top_n: usize,
@@ -54,7 +58,7 @@ fn clock_ticks_per_second() -> f64 {
     if hz > 0 { hz as f64 } else { 100.0 }
 }
 
-/// Aggregate of one process group (all PIDs sharing a `comm`).
+/// Aggregate of one process group (all PIDs sharing a normalized name).
 #[derive(Default)]
 struct ProcGroup {
     name: String,
@@ -77,7 +81,8 @@ struct ProcGroup {
 /// Collect process metrics from a procfs root directory.
 ///
 /// `proc_root` is `/proc` in production; unit tests point it at a temporary
-/// fixture tree. `patterns` are the `--process-names` wildcards; when empty,
+/// fixture tree. `patterns` are the `--process-names` wildcards matched against
+/// the *normalized* process name (see `normalize_process_name`); when empty,
 /// the top `top_n` groups by aggregated RSS are emitted. `user_hz` converts
 /// clock ticks to seconds (tests pass a known value).
 pub(crate) fn collect_from(
@@ -96,6 +101,9 @@ pub(crate) fn collect_from(
             Some(c) => c,
             None => continue, // vanished or unreadable
         };
+        let cmdline = read_cmdline(proc_root, pid).unwrap_or_default();
+        let name = normalize_process_name(&comm, &cmdline);
+
         let stat = match read_file(&dir.join("stat"))
             .and_then(|content| parse_stat(content.lines().next().unwrap_or("")))
         {
@@ -114,8 +122,8 @@ pub(crate) fn collect_from(
         let io = read_file(&dir.join("io")).as_deref().and_then(parse_io);
         let fds = count_fd_entries(&dir.join("fd"));
 
-        let group = groups.entry(comm.clone()).or_insert_with(|| ProcGroup {
-            name: comm.clone(),
+        let group = groups.entry(name.clone()).or_insert_with(|| ProcGroup {
+            name: name.clone(),
             ..Default::default()
         });
         group.count += 1;
@@ -512,6 +520,99 @@ fn count_fd_entries(fd_dir: &Path) -> Option<u64> {
 /// Read a file into a String; `None` on any error (missing file, EACCES, …).
 fn read_file(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
+}
+
+/// Read `/proc/<pid>/cmdline` as raw bytes (NUL-separated arguments).
+/// `None` when the file is missing or unreadable.
+fn read_cmdline(proc_root: &Path, pid: u32) -> Option<Vec<u8>> {
+    std::fs::read(proc_root.join(pid.to_string()).join("cmdline")).ok()
+}
+
+/// Extract argv[0] from NUL-separated cmdline bytes. Returns the first
+/// NUL-terminated segment with trailing whitespace stripped.
+/// Returns `None` when cmdline is empty or argv[0] is empty/whitespace.
+fn extract_argv0(cmdline_raw: &[u8]) -> Option<&str> {
+    if cmdline_raw.is_empty() {
+        return None;
+    }
+    let end = cmdline_raw
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(cmdline_raw.len());
+    let arg = &cmdline_raw[..end];
+    let s = std::str::from_utf8(arg).ok()?;
+    let trimmed = s.trim_end();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Return the basename (final path component after the last `/`) of `path`.
+fn basename(path: &str) -> &str {
+    path.rfind('/').map(|i| &path[i + 1..]).unwrap_or(path)
+}
+
+/// Normalize a process name from its `/proc/<pid>/comm` and
+/// `/proc/<pid>/cmdline`.  Firefox, LibreOffice, and Chromium/Chrome
+/// helper processes are rolled up under canonical names.  General
+/// binaries use the basename of argv[0] (with cosmetic cleanup); kernel
+/// threads and other processes whose cmdline is empty fall back to comm.
+pub fn normalize_process_name(comm: &str, cmdline_raw: &[u8]) -> String {
+    let argv0 = extract_argv0(cmdline_raw);
+    let argv0_basename = argv0.map(basename);
+
+    // ── Firefox ──────────────────────────────────────────────
+    let is_firefox_argv = argv0_basename.is_some_and(|b| b == "firefox" || b == "firefox-bin");
+    let is_firefox_helper = matches!(
+        comm,
+        "Isolated Web Co" | "WebExtensions" | "RDD Process" | "Socket Process" | "Privileged Cont"
+    );
+    let firefox_in_argv = argv0.is_some_and(|a| a.contains("firefox"));
+
+    if is_firefox_argv || (is_firefox_helper && firefox_in_argv) {
+        return "firefox".to_string();
+    }
+
+    // ── LibreOffice ──────────────────────────────────────────
+    if let Some(bn) = argv0_basename
+        && (bn == "soffice.bin" || bn == "oosplash" || bn.starts_with("libreoffice"))
+    {
+        return "libreoffice".to_string();
+    }
+    if comm == "soffice.bin" || comm == "oosplash" || comm.starts_with("libreoffice") {
+        return "libreoffice".to_string();
+    }
+
+    // ── Chromium / Chrome ────────────────────────────────────
+    if let Some(bn) = argv0_basename
+        && (bn == "chrome" || bn == "chromium" || bn == "chromium-browser")
+    {
+        return "chrome".to_string();
+    }
+
+    // ── General case ─────────────────────────────────────────
+    if let Some(bn) = argv0_basename {
+        // Strip trailing ": ..." pattern (e.g. "docker-proxy: some desc")
+        let cleaned = match bn.find(": ") {
+            Some(pos) => &bn[..pos],
+            None => bn,
+        };
+        // Strip trailing ':' or ' ' chars
+        let cleaned = cleaned.trim_end_matches([':', ' ']);
+        // Drop well-known binary suffixes
+        let cleaned = cleaned
+            .strip_suffix("-bin")
+            .or_else(|| cleaned.strip_suffix(".bin"))
+            .unwrap_or(cleaned);
+        if !cleaned.is_empty() {
+            return cleaned.to_string();
+        }
+    }
+
+    // Fall back to the raw comm value.
+    comm.to_string()
 }
 
 #[cfg(test)]
@@ -1154,5 +1255,558 @@ cancelled_write_bytes: 0
         let empty = ProcessCollector::new("", 25);
         assert!(empty.patterns.is_empty());
         assert_eq!(empty.top_n, 25);
+    }
+
+    // ---------------------------------------------------------------
+    // normalize_process_name unit tests
+    // ---------------------------------------------------------------
+
+    /// Build NUL-separated cmdline bytes from string slices.
+    fn cmdline(args: &[&str]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                v.push(0);
+            }
+            v.extend_from_slice(a.as_bytes());
+        }
+        if !args.is_empty() {
+            v.push(0); // trailing NUL as real /proc/<pid>/cmdline has
+        }
+        v
+    }
+
+    #[test]
+    fn test_normalize_firefox_main_binary() {
+        // argv[0] basename = "firefox"
+        assert_eq!(
+            normalize_process_name("firefox", &cmdline(&["/usr/lib/firefox/firefox"])),
+            "firefox"
+        );
+        // firefox-bin variant
+        assert_eq!(
+            normalize_process_name("firefox-bin", &cmdline(&["/usr/lib/firefox/firefox-bin"])),
+            "firefox"
+        );
+    }
+
+    #[test]
+    fn test_normalize_firefox_helper_isolated_web_co() {
+        // comm = "Isolated Web Co", argv[0] contains "firefox"
+        assert_eq!(
+            normalize_process_name(
+                "Isolated Web Co",
+                &cmdline(&["/usr/lib/firefox/firefox", "-contentproc"])
+            ),
+            "firefox"
+        );
+    }
+
+    #[test]
+    fn test_normalize_firefox_helper_web_extensions() {
+        assert_eq!(
+            normalize_process_name(
+                "WebExtensions",
+                &cmdline(&["/usr/lib/firefox/firefox", "-extension"])
+            ),
+            "firefox"
+        );
+    }
+
+    #[test]
+    fn test_normalize_firefox_helper_rdd_process() {
+        assert_eq!(
+            normalize_process_name(
+                "RDD Process",
+                &cmdline(&["/usr/lib/firefox/firefox", "-rdd"])
+            ),
+            "firefox"
+        );
+    }
+
+    #[test]
+    fn test_normalize_firefox_helper_socket_process() {
+        assert_eq!(
+            normalize_process_name(
+                "Socket Process",
+                &cmdline(&["/usr/lib/firefox/firefox", "-socket"])
+            ),
+            "firefox"
+        );
+    }
+
+    #[test]
+    fn test_normalize_firefox_helper_privileged_cont() {
+        assert_eq!(
+            normalize_process_name(
+                "Privileged Cont",
+                &cmdline(&["/usr/lib/firefox/firefox", "-privileged"])
+            ),
+            "firefox"
+        );
+    }
+
+    #[test]
+    fn test_normalize_firefox_helper_no_firefox_in_argv() {
+        // Helper comm but argv[0] does NOT contain "firefox" — fall through
+        // to general case (basename of argv[0]).
+        let name =
+            normalize_process_name("Isolated Web Co", &cmdline(&["/usr/bin/something-else"]));
+        // Not firefox — falls through to general basename
+        assert_eq!(name, "something-else");
+    }
+
+    #[test]
+    fn test_normalize_libreoffice_soffice_bin() {
+        assert_eq!(
+            normalize_process_name(
+                "soffice.bin",
+                &cmdline(&["/usr/lib/libreoffice/program/soffice.bin", "--writer"])
+            ),
+            "libreoffice"
+        );
+    }
+
+    #[test]
+    fn test_normalize_libreoffice_oosplash() {
+        assert_eq!(
+            normalize_process_name(
+                "oosplash",
+                &cmdline(&["/usr/lib/libreoffice/program/oosplash"])
+            ),
+            "libreoffice"
+        );
+    }
+
+    #[test]
+    fn test_normalize_libreoffice_comm_starts_with() {
+        // comm starts with "libreoffice", empty cmdline (e.g. short-lived helper)
+        assert_eq!(
+            normalize_process_name("libreoffice-writer", &[]),
+            "libreoffice"
+        );
+    }
+
+    #[test]
+    fn test_normalize_chrome() {
+        assert_eq!(
+            normalize_process_name("chrome", &cmdline(&["/opt/google/chrome/chrome"])),
+            "chrome"
+        );
+    }
+
+    #[test]
+    fn test_normalize_chromium() {
+        assert_eq!(
+            normalize_process_name("chromium", &cmdline(&["/usr/lib/chromium/chromium"])),
+            "chrome"
+        );
+    }
+
+    #[test]
+    fn test_normalize_chromium_browser() {
+        assert_eq!(
+            normalize_process_name("chromium-browser", &cmdline(&["/usr/bin/chromium-browser"])),
+            "chrome"
+        );
+    }
+
+    #[test]
+    fn test_normalize_kernel_thread_empty_cmdline() {
+        // Kernel threads have an empty cmdline — fall back to comm.
+        assert_eq!(normalize_process_name("kworker/0:1", &[]), "kworker/0:1");
+    }
+
+    #[test]
+    fn test_normalize_general_basename() {
+        // Regular binary: basename of argv[0].
+        assert_eq!(
+            normalize_process_name("dockerd", &cmdline(&["/usr/bin/dockerd"])),
+            "dockerd"
+        );
+    }
+
+    #[test]
+    fn test_normalize_strips_bin_suffix() {
+        // "-bin" suffix stripped from basename.
+        assert_eq!(
+            normalize_process_name("some-bin", &cmdline(&["/usr/local/bin/some-bin"])),
+            "some"
+        );
+    }
+
+    #[test]
+    fn test_normalize_strips_dot_bin_suffix() {
+        // ".bin" suffix stripped from basename.
+        assert_eq!(
+            normalize_process_name("foo.bin", &cmdline(&["/opt/app/foo.bin"])),
+            "foo"
+        );
+    }
+
+    #[test]
+    fn test_normalize_trailing_colon_space() {
+        // Trailing ": " stripped (e.g. docker-proxy variant).
+        assert_eq!(
+            normalize_process_name(
+                "docker-proxy",
+                &cmdline(&["/usr/bin/docker-proxy: some args"])
+            ),
+            "docker-proxy"
+        );
+    }
+
+    #[test]
+    fn test_normalize_empty_argv0_falls_back_to_comm() {
+        // argv[0] is empty string — fall back to comm.
+        let raw: Vec<u8> = vec![0]; // just a NUL, argv[0] is empty
+        assert_eq!(normalize_process_name("my-daemon", &raw), "my-daemon");
+    }
+
+    #[test]
+    fn test_normalize_cmdline_only_nuls() {
+        // cmdline is all NUL bytes — argv[0] is empty, fall back.
+        let raw: Vec<u8> = vec![0, 0, 0];
+        assert_eq!(
+            normalize_process_name("kernel-thread", &raw),
+            "kernel-thread"
+        );
+    }
+
+    // ---------------------------------------------------------------
+    // Firefox / LibreOffice aggregation fixture + integration test
+    // ---------------------------------------------------------------
+
+    const STAT_FIREFOX_100: &str =
+        "100 (Isolated Web Co) S 1 1 1 0 -1 4194304 100 0 0 0 50 10 0 0 5 0 0 50000 0 0\n";
+    const STAT_FIREFOX_101: &str =
+        "101 (WebExtensions) S 1 1 1 0 -1 4194304 50 0 0 0 30 5 0 0 3 0 0 30000 0 0\n";
+    const STAT_FIREFOX_102: &str =
+        "102 (RDD Process) S 1 1 1 0 -1 4194304 30 0 0 0 20 5 0 0 2 0 0 20000 0 0\n";
+    const STAT_LO_103: &str =
+        "103 (soffice.bin) S 1 1 1 0 -1 4194304 200 0 0 0 100 20 0 0 4 0 0 80000 0 0\n";
+    const STAT_KWORKER_200: &str =
+        "200 (kworker/0:1) S 0 2 0 0 -1 4194304 5 0 0 0 1 0 0 0 1 0 0 0 0 0\n";
+
+    /// Build a fixture tree exercising Firefox / LibreOffice / kernel-thread
+    /// normalization.
+    ///
+    /// ```text
+    /// 100/   Isolated Web Co  + firefox cmdline
+    /// 101/   WebExtensions    + firefox cmdline
+    /// 102/   RDD Process      + firefox cmdline
+    /// 103/   soffice.bin      + libreoffice cmdline
+    /// 200/   kworker/0:1      + empty cmdline
+    /// ```
+    fn norm_fixture_tree(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("rne-process-norm-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        fn write(root: &Path, rel: &str, content: &str) {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, content).unwrap();
+        }
+
+        fn write_bytes(root: &Path, rel: &str, content: &[u8]) {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, content).unwrap();
+        }
+
+        // pid 100 — Firefox "Isolated Web Co" helper
+        write(&root, "100/comm", "Isolated Web Co\n");
+        write_bytes(
+            &root,
+            "100/cmdline",
+            &cmdline(&["/usr/lib/firefox/firefox", "-contentproc"]),
+        );
+        write(&root, "100/stat", STAT_FIREFOX_100);
+        write(
+            &root,
+            "100/status",
+            "Name:\tIsolated Web Co\nVmSize:\t 100000 kB\nVmRSS:\t  50000 kB\nVmSwap:\t      0 kB\nThreads:\t5\n",
+        );
+        write(
+            &root,
+            "100/io",
+            "read_bytes: 1000\nwrite_bytes: 2000\nsyscr: 3\nsyscw: 4\n",
+        );
+
+        // pid 101 — Firefox "WebExtensions" helper
+        write(&root, "101/comm", "WebExtensions\n");
+        write_bytes(
+            &root,
+            "101/cmdline",
+            &cmdline(&["/usr/lib/firefox/firefox", "-extension"]),
+        );
+        write(&root, "101/stat", STAT_FIREFOX_101);
+        write(
+            &root,
+            "101/status",
+            "Name:\tWebExtensions\nVmSize:\t  60000 kB\nVmRSS:\t  30000 kB\nVmSwap:\t      0 kB\nThreads:\t3\n",
+        );
+        write(
+            &root,
+            "101/io",
+            "read_bytes: 500\nwrite_bytes: 1000\nsyscr: 2\nsyscw: 1\n",
+        );
+
+        // pid 102 — Firefox "RDD Process" helper
+        write(&root, "102/comm", "RDD Process\n");
+        write_bytes(
+            &root,
+            "102/cmdline",
+            &cmdline(&["/usr/lib/firefox/firefox", "-rdd"]),
+        );
+        write(&root, "102/stat", STAT_FIREFOX_102);
+        write(
+            &root,
+            "102/status",
+            "Name:\tRDD Process\nVmSize:\t  40000 kB\nVmRSS:\t  20000 kB\nVmSwap:\t      0 kB\nThreads:\t2\n",
+        );
+        write(
+            &root,
+            "102/io",
+            "read_bytes: 200\nwrite_bytes: 500\nsyscr: 1\nsyscw: 1\n",
+        );
+
+        // pid 103 — LibreOffice (soffice.bin)
+        write(&root, "103/comm", "soffice.bin\n");
+        write_bytes(
+            &root,
+            "103/cmdline",
+            &cmdline(&["/usr/lib/libreoffice/program/soffice.bin", "--writer"]),
+        );
+        write(&root, "103/stat", STAT_LO_103);
+        write(
+            &root,
+            "103/status",
+            "Name:\tsoffice.bin\nVmSize:\t 160000 kB\nVmRSS:\t  80000 kB\nVmSwap:\t      0 kB\nThreads:\t4\n",
+        );
+        write(
+            &root,
+            "103/io",
+            "read_bytes: 5000\nwrite_bytes: 8000\nsyscr: 10\nsyscw: 12\n",
+        );
+
+        // pid 200 — kernel thread (empty cmdline)
+        write(&root, "200/comm", "kworker/0:1\n");
+        write_bytes(&root, "200/cmdline", &[]);
+        write(&root, "200/stat", STAT_KWORKER_200);
+        write(
+            &root,
+            "200/status",
+            "Name:\tkworker/0:1\nState:\tI (idle)\nThreads:\t1\n",
+        );
+
+        root
+    }
+
+    #[test]
+    fn test_collect_from_firefox_aggregation() {
+        // 3 Firefox helper PIDs + 1 LibreOffice + 1 kernel thread.
+        // user_hz = 100.
+        let root = norm_fixture_tree("ffagg");
+        let mut batch = MetricBatch::new("test".into());
+        // Match all processes (empty patterns = top-N mode; 10 is enough).
+        collect_from(&root, &[], 10, 100.0, &mut batch);
+        let req = batch.build_request();
+        drop_tree(&root);
+
+        // We expect 3 groups: firefox, libreoffice, kworker/0:1
+        let counts = metric_points(&req, "system.process.count").unwrap();
+        assert_eq!(counts.len(), 3);
+
+        // Firefox group: 3 PIDs aggregated
+        let ff_count = find_point(counts, &[("process_name", "firefox")]).unwrap();
+        approx(point_value(ff_count), 3.0);
+
+        // LibreOffice: 1 PID
+        let lo_count = find_point(counts, &[("process_name", "libreoffice")]).unwrap();
+        approx(point_value(lo_count), 1.0);
+
+        // Kernel thread: 1 PID
+        let kw_count = find_point(counts, &[("process_name", "kworker/0:1")]).unwrap();
+        approx(point_value(kw_count), 1.0);
+
+        // Firefox CPU time: 3 PIDs aggregated (50+30+20 user, 10+5+5 system ticks)
+        let cpu = metric_points(&req, "system.process.cpu.time").unwrap();
+        assert_eq!(cpu.len(), 12); // 3 groups × 4 states
+        approx(
+            point_value(
+                find_point(cpu, &[("process_name", "firefox"), ("state", "user")]).unwrap(),
+            ),
+            1.0, // (50+30+20)/100
+        );
+        approx(
+            point_value(
+                find_point(cpu, &[("process_name", "firefox"), ("state", "system")]).unwrap(),
+            ),
+            0.2, // (10+5+5)/100
+        );
+        approx(
+            point_value(
+                find_point(cpu, &[("process_name", "libreoffice"), ("state", "user")]).unwrap(),
+            ),
+            1.0, // 100/100
+        );
+
+        // Firefox memory: 50000+30000+20000 = 100000 kB RSS
+        let usage = metric_points(&req, "system.process.memory.usage").unwrap();
+        approx(
+            point_value(find_point(usage, &[("process_name", "firefox")]).unwrap()),
+            100_000.0 * 1024.0,
+        );
+        // LibreOffice memory: 80000 kB RSS
+        approx(
+            point_value(find_point(usage, &[("process_name", "libreoffice")]).unwrap()),
+            80_000.0 * 1024.0,
+        );
+        // Kernel thread: no VmRSS line → 0 bytes
+        approx(
+            point_value(find_point(usage, &[("process_name", "kworker/0:1")]).unwrap()),
+            0.0,
+        );
+
+        // Firefox threads: 5+3+2 = 10
+        let threads = metric_points(&req, "system.process.threads").unwrap();
+        approx(
+            point_value(find_point(threads, &[("process_name", "firefox")]).unwrap()),
+            10.0,
+        );
+        approx(
+            point_value(find_point(threads, &[("process_name", "libreoffice")]).unwrap()),
+            4.0,
+        );
+        approx(
+            point_value(find_point(threads, &[("process_name", "kworker/0:1")]).unwrap()),
+            1.0,
+        );
+
+        // Firefox disk I/O: read_bytes 1000+500+200=1700
+        let disk_io = metric_points(&req, "system.process.disk.io").unwrap();
+        approx(
+            point_value(
+                find_point(
+                    disk_io,
+                    &[("process_name", "firefox"), ("direction", "read")],
+                )
+                .unwrap(),
+            ),
+            1700.0,
+        );
+        approx(
+            point_value(
+                find_point(
+                    disk_io,
+                    &[("process_name", "firefox"), ("direction", "write")],
+                )
+                .unwrap(),
+            ),
+            3500.0, // 2000+1000+500
+        );
+    }
+
+    #[test]
+    fn test_collect_from_pattern_matches_normalized_name() {
+        // --process-names firefox should match the *normalized* group name.
+        let root = norm_fixture_tree("ffpat");
+        let mut batch = MetricBatch::new("test".into());
+        let patterns: Vec<String> = vec!["firefox".into()];
+        collect_from(&root, &patterns, 25, 100.0, &mut batch);
+        let req = batch.build_request();
+        drop_tree(&root);
+
+        let counts = metric_points(&req, "system.process.count").unwrap();
+        assert_eq!(counts.len(), 1);
+        assert!(find_point(counts, &[("process_name", "firefox")]).is_some());
+        assert!(find_point(counts, &[("process_name", "libreoffice")]).is_none());
+        assert!(find_point(counts, &[("process_name", "kworker/0:1")]).is_none());
+    }
+
+    #[test]
+    fn test_collect_from_pattern_matches_kernel_thread() {
+        // --process-names kworker* should match kernel threads by normalized name.
+        let root = norm_fixture_tree("kwpat");
+        let mut batch = MetricBatch::new("test".into());
+        let patterns: Vec<String> = vec!["kworker*".into()];
+        collect_from(&root, &patterns, 25, 100.0, &mut batch);
+        let req = batch.build_request();
+        drop_tree(&root);
+
+        let counts = metric_points(&req, "system.process.count").unwrap();
+        assert_eq!(counts.len(), 1);
+        assert!(find_point(counts, &[("process_name", "kworker/0:1")]).is_some());
+    }
+
+    #[test]
+    fn test_normalize_dockerd_basename() {
+        // dockerd with full path argv[0] — basename is "dockerd".
+        assert_eq!(
+            normalize_process_name("dockerd", &cmdline(&["/usr/bin/dockerd", "-H", "fd://"])),
+            "dockerd"
+        );
+    }
+
+    #[test]
+    fn test_normalize_postgres() {
+        assert_eq!(
+            normalize_process_name(
+                "postgres",
+                &cmdline(&[
+                    "/usr/lib/postgresql/16/bin/postgres",
+                    "-D",
+                    "/var/lib/postgresql/16/main"
+                ])
+            ),
+            "postgres"
+        );
+    }
+
+    #[test]
+    fn test_normalize_systemd_journald() {
+        assert_eq!(
+            normalize_process_name(
+                "systemd-journal",
+                &cmdline(&["/usr/lib/systemd/systemd-journald"])
+            ),
+            "systemd-journald"
+        );
+    }
+
+    #[test]
+    fn test_extract_argv0_simple() {
+        let raw = cmdline(&["/usr/bin/foo", "--bar"]);
+        assert_eq!(extract_argv0(&raw), Some("/usr/bin/foo"));
+    }
+
+    #[test]
+    fn test_extract_argv0_empty() {
+        assert_eq!(extract_argv0(&[]), None);
+    }
+
+    #[test]
+    fn test_extract_argv0_trailing_colon_space() {
+        // extract_argv0 only strips trailing whitespace; ": ..." stripping
+        // is done later in normalize_process_name on the basename.
+        let raw = cmdline(&["/usr/bin/docker-proxy: some args"]);
+        assert_eq!(
+            extract_argv0(&raw),
+            Some("/usr/bin/docker-proxy: some args")
+        );
+    }
+
+    #[test]
+    fn test_basename() {
+        assert_eq!(basename("/usr/bin/dockerd"), "dockerd");
+        assert_eq!(basename("firefox"), "firefox");
+        assert_eq!(basename("/"), "");
+        assert_eq!(basename("/usr/lib/firefox/firefox"), "firefox");
     }
 }

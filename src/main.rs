@@ -34,9 +34,11 @@ struct Cli {
     #[arg(long, default_value = "600")]
     smart_interval: u64,
 
-    /// Comma-separated wildcard patterns of process names (comm) to monitor
-    /// with the opt-in process collector, e.g. systemd*,dockerd,postgres,
-    /// llama*. Empty = top N by total RSS (see --process-top)
+    /// Comma-separated wildcard patterns matched against the *normalized*
+    /// process group name (derived from /proc/<pid>/cmdline argv[0] basename,
+    /// with Firefox/LibreOffice/Chrome helpers rolled up to canonical names;
+    /// falls back to /proc/<pid>/comm when cmdline is empty).
+    /// Empty = top N by total RSS (see --process-top)
     #[arg(long, default_value = "")]
     process_names: String,
 

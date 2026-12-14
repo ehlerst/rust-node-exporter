@@ -306,7 +306,12 @@ The collector is a graceful no-op when `/proc/spl/kstat/zfs` is absent (ZFS not 
 | `system.process.threads` | Gauge | {threads} | `/proc/<pid>/status` | `Threads` summed; attribute `process_name` |
 | `system.process.count` | Gauge | {processes} | `/proc` scan | Number of PIDs aggregated into the group; attribute `process_name` |
 
-Processes are grouped by `comm` (`/proc/<pid>/comm`) — the `pid` is
+Processes are grouped by a *normalized* name derived from the basename of
+argv[0] in `/proc/<pid>/cmdline`. Firefox, LibreOffice, and
+Chromium/Chrome helper processes are rolled up under canonical names
+(e.g. `"Isolated Web Co"` + `firefox` in argv[0] → `"firefox"`).
+When `/proc/<pid>/cmdline` is empty (kernel threads), the raw `comm`
+value is used as-is. The `pid` is
 intentionally **not** an attribute, so worker processes sharing a name
 produce a single aggregate set of data points. Groups are selected by the
 `--process-names` wildcard patterns; when that flag is empty, the top
