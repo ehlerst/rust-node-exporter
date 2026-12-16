@@ -7,15 +7,16 @@ set -euo pipefail
 # Usage:
 #   ./scripts/deploy-deb.sh --endpoint http://otel-collector:4317 host1 host2 ...
 #   ./scripts/deploy-deb.sh --endpoint http://otel-collector:4317 --hosts-file hosts.txt
-#   ./scripts/deploy-deb.sh --endpoint http://otel-collector:4317 --version 0.4.1 --dry-run host1 host2
+#   ./scripts/deploy-deb.sh --endpoint http://otel-collector:4317 --version 0.4.2 --dry-run host1 host2
 
 REPO="ehlerst/rust-node-exporter"
-VERSION="0.4.1"
+VERSION="0.4.2"
 ENDPOINT=""
 INTERVAL="30"
 FALLBACK_USER="tim"
 PURGE_OLD=0
 DRY_RUN=0
+USE_MUSL=0
 HOSTS_FILE=""
 HOSTS=()
 
@@ -30,6 +31,7 @@ Options:
   -u, --fallback-user <USER>  SSH user to try if root login fails [default: tim]
   -f, --hosts-file <FILE>     File with one hostname/IP per line (# comments allowed)
       --purge-old             Purge prometheus-node-exporter apt package after stopping
+      --musl                   Prefer static musl-linked .deb (auto-detected when glibc < 2.39)
       --dry-run               Check SSH auth, detected arch, and old service without changing hosts
   -h, --help                  Show this help
 EOF
@@ -43,6 +45,7 @@ while [[ $# -gt 0 ]]; do
     -u|--fallback-user) FALLBACK_USER="$2"; shift 2 ;;
     -f|--hosts-file) HOSTS_FILE="$2"; shift 2 ;;
     --purge-old) PURGE_OLD=1; shift ;;
+    --musl) USE_MUSL=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; HOSTS+=("$@"); break ;;
@@ -128,6 +131,28 @@ for host in "${HOSTS[@]}"; do
     continue
   fi
   echo "  Arch: ${remote_arch} -> ${suffix}"
+
+  # Detect glibc version and auto-select musl if < 2.39
+  glibc_ver="$(ssh "${SSH_OPTS[@]}" "${login_user}@${host}" \
+    'ldd --version 2>&1 | head -1 | awk "{print \$NF}" || echo "0.0"' \
+    2>/dev/null || echo "0.0")"
+  echo "  glibc: ${glibc_ver}"
+
+  use_musl="${USE_MUSL}"
+  if [[ "$use_musl" -eq 0 ]]; then
+    # Auto-detect: if glibc < 2.39, fall back to musl .deb
+    if printf '%s\n' "2.39" "$glibc_ver" | sort -V -C 2>/dev/null; then
+      : # glibc_ver >= 2.39, keep gnu
+    else
+      echo "  glibc ${glibc_ver} < 2.39 — falling back to musl .deb"
+      use_musl=1
+    fi
+  fi
+
+  if [[ "$use_musl" -eq 1 ]]; then
+    suffix="${suffix}-musl"
+    echo "  Using musl suffix: ${suffix}"
+  fi
 
   old_units="$(ssh "${SSH_OPTS[@]}" "${login_user}@${host}" \
     'for u in prometheus-node-exporter.service node_exporter.service nodeexporter.service; do systemctl list-unit-files "$u" --no-legend 2>/dev/null | grep -q . && echo "$u"; done || true' \
