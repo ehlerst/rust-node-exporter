@@ -179,3 +179,22 @@ async fn test_empty_batch_export() {
     let rm = &req.resource_metrics[0];
     assert_eq!(rm.scope_metrics[0].metrics.len(), 0);
 }
+
+#[tokio::test]
+async fn test_lazy_connect_when_server_unreachable() {
+    // Bind and immediately drop a listener to get an unused localhost port.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let mut exporter = rust_node_exporter::otlp::OtlpExporter::connect(
+        format!("http://{addr}"),
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .expect("lazy connect should succeed even when collector is down");
+
+    // Pushing while unreachable should log and return without panicking.
+    let mut batch = MetricBatch::new("lazy-test".into());
+    exporter.push(batch.build_request()).await;
+}
