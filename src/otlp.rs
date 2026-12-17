@@ -1,7 +1,11 @@
 use crate::proto::opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest;
 use crate::proto::opentelemetry::proto::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
 use std::time::Duration;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint};
+
+const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Lean OTLP/gRPC push exporter.
 ///
@@ -12,12 +16,24 @@ pub struct OtlpExporter {
 }
 
 impl OtlpExporter {
-    /// Connect to an OTLP/gRPC collector endpoint.
+    /// Configure an OTLP/gRPC collector endpoint.
+    ///
+    /// Uses TCP and HTTP/2 keep-alive to keep the persistent HTTP/2 channel
+    /// healthy across idle periods between scrapes, and `connect_lazy()` so
+    /// transient collector outages at startup do not fail initialization.
     pub async fn connect(
         endpoint: String,
         timeout: Duration,
     ) -> Result<Self, tonic::transport::Error> {
-        let client = MetricsServiceClient::connect(endpoint).await?;
+        let channel = Endpoint::from_shared(endpoint)?
+            .connect_timeout(timeout)
+            .timeout(timeout)
+            .tcp_keepalive(Some(TCP_KEEPALIVE))
+            .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
+            .connect_lazy();
+        let client = MetricsServiceClient::new(channel);
         Ok(Self { client, timeout })
     }
 
