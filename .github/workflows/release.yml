@@ -46,6 +46,39 @@ jobs:
             cc: arm-linux-gnueabihf-gcc
             cross_pkgs: gcc-arm-linux-gnueabihf
             continue-on-error: true
+          # Musl (static) targets — no glibc dependency
+          - arch: amd64
+            deb_suffix: amd64-musl
+            target: x86_64-unknown-linux-musl
+            rpm_suffix: ""
+            cc: ""
+            cross_pkgs: ""
+            linker: rust-lld
+            continue-on-error: true
+          - arch: arm64
+            deb_suffix: arm64-musl
+            target: aarch64-unknown-linux-musl
+            rpm_suffix: ""
+            cc: ""
+            cross_pkgs: ""
+            linker: rust-lld
+            continue-on-error: true
+          - arch: armhf
+            deb_suffix: armv7-armhf-musl
+            target: armv7-unknown-linux-musleabihf
+            rpm_suffix: ""
+            cc: ""
+            cross_pkgs: ""
+            linker: rust-lld
+            continue-on-error: true
+          - arch: armhf
+            deb_suffix: armv6-armhf-musl
+            target: arm-unknown-linux-musleabihf
+            rpm_suffix: ""
+            cc: ""
+            cross_pkgs: ""
+            linker: rust-lld
+            continue-on-error: true
     continue-on-error: ${{ matrix.continue-on-error }}
     steps:
       - uses: actions/checkout@v4
@@ -65,8 +98,10 @@ jobs:
 
       - name: Build release binary
         run: |
-          if [ -n "${{ matrix.cc }}" ]; then
-            TARGET_UPPER=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
+          TARGET_UPPER=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
+          if [ -n "${{ matrix.linker }}" ]; then
+            export "CARGO_TARGET_${TARGET_UPPER}_LINKER=${{ matrix.linker }}"
+          elif [ -n "${{ matrix.cc }}" ]; then
             export "CARGO_TARGET_${TARGET_UPPER}_LINKER=${{ matrix.cc }}"
           fi
           cargo build --release --target ${{ matrix.target }}
