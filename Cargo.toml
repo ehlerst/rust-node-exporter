@@ -4,6 +4,7 @@ version = "0.4.3"
 edition = "2024"
 license = "Apache-2.0"
 description = "Minimal OTLP/gRPC-only Linux node exporter"
+repository = "https://github.com/ehlerst/rust-node-exporter"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
