@@ -16,9 +16,9 @@ conventions where defined (`SPEC.md` §4).
 
 ## Build
 
-Tested with `cargo 1.100.0` (Rust stable). The protobuf types are
-generated at build time by `build.rs` from the vendored protos in
-`proto/opentelemetry/proto/`:
+Requires Rust `1.101.0` or newer (edition 2024) and `protoc`
+(`protobuf-compiler`). The protobuf types are generated at build time by
+`build.rs` from the vendored protos in `proto/opentelemetry/proto/`:
 
 ```sh
 ~/.cargo/bin/cargo build --release
@@ -163,12 +163,13 @@ Notes:
 ## Benchmarks
 
 Measured on x86-64 Linux (AMD Ryzen 7 5800H, 16 threads, 28 GiB RAM),
-`cargo build --release` (cargo 1.100.0), all 18 collectors pushing to
-`http://127.0.0.1:4317`:
+`cargo build --release` (Rust 1.101.0: `opt-level = "s"`, fat LTO,
+`trim-paths = "all"`, `#[optimize(speed)]` on hot scrape/parse paths,
+single-threaded Tokio runtime), all 20 default collectors:
 
 | Metric | Value |
 |---|---|
-| Binary size (unstripped) | 4,093,672 bytes (~3.9 MiB) |
-| Binary size (stripped) | 2,832,488 bytes (~2.7 MiB) |
-| Live process RSS (`VmRSS` / `VmHWM`) | ~7.0 MiB (`7,188 KiB`) |
-| CPU (10 scrapes @ 1s, incl. startup) | 50 ms (~≤ 0.033% avg @ 15s) |
+| Binary size (stripped by Cargo) | 1,396,048 bytes (~1.33 MiB) |
+| Live process RSS (`VmRSS` / `VmHWM`) | ~3.9 MiB (`3,968 KiB`) |
+| OS threads | 1 |
+| Per-scrape heap churn | 189 KiB (3,555 allocs; -88.6% vs v0.4.3) |

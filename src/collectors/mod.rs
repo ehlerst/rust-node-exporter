@@ -1,5 +1,9 @@
 use crate::metrics::MetricBatch;
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::io::Read;
+use std::mem::DropGuard;
+use std::path::Path;
 
 mod btrfs;
 mod cpu;
@@ -54,6 +58,7 @@ pub const ALL_COLLECTORS: &[&str] = &[
 /// Parse a comma-separated collector list. Returns "all" expanded.
 /// "all" within a comma list (e.g. "all,smart") expands to
 /// ALL_COLLECTORS plus the extra tokens.
+#[optimize(size)]
 pub fn parse_collectors(raw: &str) -> HashSet<&str> {
     let tokens: Vec<&str> = raw
         .split(',')
@@ -75,6 +80,7 @@ pub fn parse_collectors(raw: &str) -> HashSet<&str> {
 }
 
 /// Run enabled collectors and populate the batch.
+#[optimize(speed)]
 pub fn collect(
     enabled: &HashSet<&str>,
     batch: &mut MetricBatch,
@@ -84,6 +90,7 @@ pub fn collect(
     exclude_devices: &str,
     exclude_mounts: &str,
 ) {
+    batch.begin_scrape();
     if enabled.contains("cpu") {
         cpu.collect(batch);
     }
@@ -152,29 +159,54 @@ pub fn collect(
     }
 }
 
+thread_local! {
+    static PROC_SCRATCH: RefCell<String> = RefCell::new(String::with_capacity(8192));
+}
+
+/// Read a `/proc` or `/sys` file into a reusable thread-local scratch buffer
+/// and pass its contents to `f`. Re-entrant and panic-safe via `DropGuard`.
+#[optimize(speed)]
+pub(crate) fn read_file_with<P: AsRef<Path>, R>(path: P, f: impl FnOnce(&str) -> R) -> R {
+    let mut buf = DropGuard::new(PROC_SCRATCH.with(|cell| cell.take()), |mut b| {
+        b.clear();
+        PROC_SCRATCH.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if b.capacity() > slot.capacity() {
+                *slot = b;
+            }
+        });
+    });
+    buf.clear();
+    if let Ok(mut file) = std::fs::File::open(path) {
+        let _ = file.read_to_string(&mut buf);
+    }
+    f(&buf)
+}
+
+/// Read a /proc file into a reusable scratch buffer and pass it to `f`.
+#[optimize(speed)]
+pub(crate) fn read_proc_with<R>(path: &str, f: impl FnOnce(&str) -> R) -> R {
+    read_file_with(path, f)
+}
+
 /// Read a /proc file into a String, returning empty on any error.
+#[allow(dead_code)]
 pub(crate) fn read_proc(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
 // uptime is tiny — inline it here rather than a separate file
+#[optimize(speed)]
 fn collect_uptime(batch: &mut MetricBatch) {
-    let content = read_proc("/proc/uptime");
-    let secs = content
-        .split_ascii_whitespace()
-        .next()
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0);
+    read_proc_with("/proc/uptime", |content| {
+        let secs = content
+            .split_ascii_whitespace()
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
 
-    batch.add_gauge(
-        "system.uptime",
-        "System uptime",
-        "s",
-        &[crate::metrics::DataPoint {
-            value: secs,
-            attrs: vec![],
-        }],
-    );
+        batch.add_gauge_one("system.uptime", "System uptime", "s", secs);
+    });
 }
 
 #[cfg(test)]

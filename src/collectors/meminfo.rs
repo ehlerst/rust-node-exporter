@@ -1,108 +1,119 @@
-use crate::metrics::{DataPoint, MetricBatch};
-use std::collections::HashMap;
+use crate::metrics::MetricBatch;
 
-/// Collect memory metrics from /proc/meminfo.
-pub fn collect(batch: &mut MetricBatch) {
-    let content = super::read_proc("/proc/meminfo");
-    collect_from(&content, batch);
+/// Extracted `/proc/meminfo` fields in kB (stack-allocated, zero heap usage).
+#[derive(Default)]
+struct MemInfo {
+    mem_total: Option<u64>,
+    mem_free: u64,
+    mem_available: u64,
+    buffers: u64,
+    cached: u64,
+    sreclaimable: u64,
+    swap_total: u64,
+    swap_free: u64,
 }
 
-fn collect_from(content: &str, batch: &mut MetricBatch) {
-    let map = parse_meminfo(content);
+/// Collect memory metrics from /proc/meminfo.
+#[optimize(speed)]
+pub fn collect(batch: &mut MetricBatch) {
+    super::read_proc_with("/proc/meminfo", |content| collect_from(content, batch));
+}
 
-    // Memory usage by state
-    let mut mem_points: Vec<DataPoint> = Vec::with_capacity(6);
-    for (state, key) in [
-        ("total", "MemTotal"),
-        ("free", "MemFree"),
-        ("available", "MemAvailable"),
-        ("buffers", "Buffers"),
-        ("cached", "Cached"),
-        ("used", "__used__"), // computed below
+#[optimize(speed)]
+fn collect_from(content: &str, batch: &mut MetricBatch) {
+    let info = parse_meminfo_struct(content);
+
+    let total_kb = info.mem_total.unwrap_or(0);
+    let used_kb =
+        total_kb.saturating_sub(info.mem_free + info.buffers + info.cached + info.sreclaimable);
+
+    let mut mem_writer = batch.start_points(6);
+    for (state, value) in [
+        ("total", total_kb),
+        ("free", info.mem_free),
+        ("available", info.mem_available),
+        ("buffers", info.buffers),
+        ("cached", info.cached),
+        ("used", used_kb),
     ] {
-        let value = if key == "__used__" {
-            let total = map.get("MemTotal").copied().unwrap_or(0);
-            let free = map.get("MemFree").copied().unwrap_or(0);
-            let buffers = map.get("Buffers").copied().unwrap_or(0);
-            let cached = map.get("Cached").copied().unwrap_or(0);
-            let sreclaimable = map.get("SReclaimable").copied().unwrap_or(0);
-            total.saturating_sub(free + buffers + cached + sreclaimable)
-        } else {
-            map.get(key).copied().unwrap_or(0)
-        };
-        mem_points.push(DataPoint {
-            value: value as f64 * 1024.0, // meminfo reports in kB
-            attrs: vec![("state", state.into())],
-        });
+        mem_writer.push(value as f64 * 1024.0, &[("state", state)]);
     }
-    batch.add_gauge(
+    batch.finish_gauge(
         "system.memory.usage",
         "Memory usage by state",
         "By",
-        &mem_points,
+        mem_writer,
     );
 
     // Memory utilization (fraction)
-    let total = map.get("MemTotal").copied().unwrap_or(1);
-    let available = map.get("MemAvailable").copied().unwrap_or(0);
-    let used = total.saturating_sub(available);
-    let utilization = if total > 0 {
-        used as f64 / total as f64
+    let total_for_util = info.mem_total.unwrap_or(1);
+    let used = total_for_util.saturating_sub(info.mem_available);
+    let utilization = if total_for_util > 0 {
+        used as f64 / total_for_util as f64
     } else {
         0.0
     };
-    batch.add_gauge(
+    batch.add_gauge_one(
         "system.memory.utilization",
         "Memory utilization (fraction 0-1)",
         "1",
-        &[DataPoint {
-            value: utilization,
-            attrs: vec![],
-        }],
+        utilization,
     );
 
     // Swap usage
-    let swap_total = map.get("SwapTotal").copied().unwrap_or(0);
-    let swap_free = map.get("SwapFree").copied().unwrap_or(0);
-    let swap_used = swap_total.saturating_sub(swap_free);
-
-    batch.add_gauge(
+    let swap_used = info.swap_total.saturating_sub(info.swap_free);
+    let mut swap_writer = batch.start_points(3);
+    swap_writer.push(info.swap_total as f64 * 1024.0, &[("state", "total")]);
+    swap_writer.push(info.swap_free as f64 * 1024.0, &[("state", "free")]);
+    swap_writer.push(swap_used as f64 * 1024.0, &[("state", "used")]);
+    batch.finish_gauge(
         "system.memory.swap.usage",
         "Swap usage by state",
         "By",
-        &[
-            DataPoint {
-                value: swap_total as f64 * 1024.0,
-                attrs: vec![("state", "total".into())],
-            },
-            DataPoint {
-                value: swap_free as f64 * 1024.0,
-                attrs: vec![("state", "free".into())],
-            },
-            DataPoint {
-                value: swap_used as f64 * 1024.0,
-                attrs: vec![("state", "used".into())],
-            },
-        ],
+        swap_writer,
     );
 }
 
-/// Parse /proc/meminfo into a key→kB map.
-fn parse_meminfo(content: &str) -> HashMap<&str, u64> {
-    let mut map = HashMap::new();
+/// Single-pass zero-allocation `/proc/meminfo` parser.
+#[optimize(speed)]
+fn parse_meminfo_struct(content: &str) -> MemInfo {
+    let mut info = MemInfo::default();
     for line in content.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() < 2 {
+        let Some((key, rest)) = line.split_once(':') else {
             continue;
-        }
-        let key = parts[0].trim();
-        let value_str = parts[1]
-            .trim()
+        };
+        let key = key.trim();
+        let val = rest
             .split_ascii_whitespace()
             .next()
-            .unwrap_or("0");
+            .and_then(|s| s.parse::<u64>().ok());
+        let Some(val) = val else { continue };
+        match key {
+            "MemTotal" => info.mem_total = Some(val),
+            "MemFree" => info.mem_free = val,
+            "MemAvailable" => info.mem_available = val,
+            "Buffers" => info.buffers = val,
+            "Cached" => info.cached = val,
+            "SReclaimable" => info.sreclaimable = val,
+            "SwapTotal" => info.swap_total = val,
+            "SwapFree" => info.swap_free = val,
+            _ => {}
+        }
+    }
+    info
+}
+
+/// Parse /proc/meminfo into a key→kB map.
+#[cfg(test)]
+fn parse_meminfo(content: &str) -> std::collections::HashMap<&str, u64> {
+    let mut map = std::collections::HashMap::new();
+    for line in content.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let value_str = rest.split_ascii_whitespace().next().unwrap_or("0");
         if let Ok(val) = value_str.parse::<u64>() {
-            map.insert(key, val);
+            map.insert(key.trim(), val);
         }
     }
     map

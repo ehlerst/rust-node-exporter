@@ -1,77 +1,62 @@
-use crate::metrics::{DataPoint, MetricBatch};
+use crate::metrics::MetricBatch;
 
 /// Collect load average metrics from /proc/loadavg.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
-    let content = super::read_proc("/proc/loadavg");
-    collect_from(&content, batch);
+    super::read_proc_with("/proc/loadavg", |content| collect_from(content, batch));
 }
 
+#[optimize(speed)]
 fn collect_from(content: &str, batch: &mut MetricBatch) {
-    let fields: Vec<&str> = content.split_ascii_whitespace().collect();
-    if fields.len() < 3 {
+    let mut fields = content.split_ascii_whitespace();
+    let (Some(f0), Some(f1), Some(f2)) = (fields.next(), fields.next(), fields.next()) else {
         return;
-    }
-
-    let load1 = fields[0].parse::<f64>().unwrap_or(0.0);
-    let load5 = fields[1].parse::<f64>().unwrap_or(0.0);
-    let load15 = fields[2].parse::<f64>().unwrap_or(0.0);
-
-    // Running + total threads info (optional, fields 3 contains "running/total")
-    let (running, total) = if fields.len() >= 4 {
-        let parts: Vec<&str> = fields[3].split('/').collect();
-        let running = parts[0].parse::<f64>().unwrap_or(0.0);
-        let total = parts[1].parse::<f64>().unwrap_or(0.0);
-        (running, total)
-    } else {
-        (0.0, 0.0)
     };
 
-    batch.add_gauge(
+    let load1 = f0.parse::<f64>().unwrap_or(0.0);
+    let load5 = f1.parse::<f64>().unwrap_or(0.0);
+    let load15 = f2.parse::<f64>().unwrap_or(0.0);
+
+    // Running + total threads info (optional, 4th field contains "running/total")
+    let (running, total) = match fields.next().and_then(|s| s.split_once('/')) {
+        Some((r, t)) => (
+            r.parse::<f64>().unwrap_or(0.0),
+            t.parse::<f64>().unwrap_or(0.0),
+        ),
+        None => (0.0, 0.0),
+    };
+
+    batch.add_gauge_one(
         "system.cpu.load_average.1m",
         "1-minute load average",
         "1",
-        &[DataPoint {
-            value: load1,
-            attrs: vec![],
-        }],
+        load1,
     );
-    batch.add_gauge(
+    batch.add_gauge_one(
         "system.cpu.load_average.5m",
         "5-minute load average",
         "1",
-        &[DataPoint {
-            value: load5,
-            attrs: vec![],
-        }],
+        load5,
     );
-    batch.add_gauge(
+    batch.add_gauge_one(
         "system.cpu.load_average.15m",
         "15-minute load average",
         "1",
-        &[DataPoint {
-            value: load15,
-            attrs: vec![],
-        }],
+        load15,
     );
 
     if total > 0.0 {
-        batch.add_gauge(
+        batch.add_gauge_one(
             "system.cpu.threads_running",
             "Currently running threads",
             "{threads}",
-            &[DataPoint {
-                value: running,
-                attrs: vec![],
-            }],
+            running,
         );
-        batch.add_gauge(
+        batch.add_gauge_one(
             "system.cpu.threads_total",
             "Total threads",
             "{threads}",
-            &[DataPoint {
-                value: total,
-                attrs: vec![],
-            }],
+            total,
         );
     }
 }

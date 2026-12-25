@@ -1,32 +1,31 @@
-use crate::metrics::{DataPoint, MetricBatch};
+use crate::metrics::MetricBatch;
 
 /// Collect entropy metrics from /proc/sys/kernel/random/entropy_avail.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
-    let content = super::read_proc("/proc/sys/kernel/random/entropy_avail");
-    collect_from(&content, batch);
+    super::read_proc_with("/proc/sys/kernel/random/entropy_avail", |content| {
+        collect_from(content, batch)
+    });
 }
 
 /// Parse entropy_avail content (a single integer, bits). Emits
 /// `system.entropy.available` (gauge, unit `bit`); emits nothing if no
 /// numeric value is present.
+#[optimize(speed)]
 fn collect_from(content: &str, batch: &mut MetricBatch) {
-    let value = match content
+    let Some(value) = content
         .split_ascii_whitespace()
         .next()
         .and_then(|s| s.parse::<f64>().ok())
-    {
-        Some(v) => v,
-        None => return,
+    else {
+        return;
     };
 
-    batch.add_gauge(
+    batch.add_gauge_one(
         "system.entropy.available",
         "Available entropy from the kernel CRNG pool",
         "bit",
-        &[DataPoint {
-            value,
-            attrs: vec![],
-        }],
+        value,
     );
 }
 

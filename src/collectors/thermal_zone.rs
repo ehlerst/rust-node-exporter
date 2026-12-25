@@ -1,11 +1,12 @@
-use crate::metrics::{DataPoint, MetricBatch};
-use std::path::{Path, PathBuf};
+use crate::metrics::MetricBatch;
+use std::path::Path;
 
 /// Collect thermal zone temperature metrics from
 /// `/sys/class/thermal/thermal_zone*/{type,temp}`.
 ///
 /// Temperatures are reported by sysfs in millidegrees Celsius and are
 /// converted to degrees C.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
     collect_from(Path::new("/sys/class/thermal"), batch);
 }
@@ -14,73 +15,63 @@ pub fn collect(batch: &mut MetricBatch) {
 /// unit tests point this at a fixture tree under a temporary directory
 /// instead of the live system). Only `thermal_zoneN` subdirectories are
 /// considered — e.g. `cooling_device*` entries are skipped.
+#[optimize(speed)]
 pub(crate) fn collect_from(root: &Path, batch: &mut MetricBatch) {
-    let entries = match read_dir_paths(root) {
-        Some(entries) => entries,
-        None => return,
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
     };
 
-    let mut points: Vec<DataPoint> = Vec::new();
+    let mut writer = batch.start_points(8);
 
-    for dir in &entries {
-        let zone_name = match dir.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
-            None => continue,
+    for entry in entries.flatten() {
+        let os_name = entry.file_name();
+        let Some(zone_name) = os_name.to_str() else {
+            continue;
         };
-        if !is_thermal_zone_dir(zone_name) || !dir.is_dir() {
+        if !is_thermal_zone_dir(zone_name) {
+            continue;
+        }
+        let mut dir = entry.path();
+        if !dir.is_dir() {
             continue;
         }
 
-        let temp_raw = read_sysfile(&dir.join("temp"));
-        let millidegrees = match temp_raw.parse::<f64>() {
-            Ok(v) => v,
-            Err(_) => continue, // file missing, unreadable, or not numeric
+        dir.push("temp");
+        let millidegrees = super::read_file_with(&dir, |s| s.trim().parse::<f64>().ok());
+        dir.pop();
+        let Some(millidegrees) = millidegrees else {
+            continue;
         };
 
-        let zone_type = read_sysfile(&dir.join("type"));
-        if zone_type.is_empty() {
-            continue;
-        }
-
-        points.push(DataPoint {
-            value: millidegrees / 1000.0, // millidegrees C -> C
-            attrs: vec![("zone", zone_name.to_owned()), ("type", zone_type)],
+        dir.push("type");
+        super::read_file_with(&dir, |raw| {
+            let zone_type = raw.trim();
+            if !zone_type.is_empty() {
+                writer.push(
+                    millidegrees / 1000.0,
+                    &[("zone", zone_name), ("type", zone_type)],
+                );
+            }
         });
     }
 
-    if !points.is_empty() {
-        batch.add_gauge(
-            "system.thermal_zone.temperature",
-            "Thermal zone temperature",
-            "Cel",
-            &points,
-        );
-    }
+    batch.finish_gauge(
+        "system.thermal_zone.temperature",
+        "Thermal zone temperature",
+        "Cel",
+        writer,
+    );
 }
 
 /// True for thermal zone directory names like `thermal_zone0`,
 /// `thermal_zone12` — the prefix `thermal_zone` followed by one or more
 /// ASCII digits.
+#[optimize(speed)]
 fn is_thermal_zone_dir(name: &str) -> bool {
-    let digits = match name.strip_prefix("thermal_zone") {
-        Some(d) => d,
-        None => return false,
+    let Some(digits) = name.strip_prefix("thermal_zone") else {
+        return false;
     };
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Read directory entries into paths, skipping unreadable entries.
-fn read_dir_paths(dir: &Path) -> Option<Vec<PathBuf>> {
-    std::fs::read_dir(dir)
-        .ok()
-        .map(|entries| entries.filter_map(|e| e.ok().map(|e| e.path())).collect())
-}
-
-/// Read a sysfs attribute file, trimmed; empty string on any error.
-fn read_sysfile(path: &Path) -> String {
-    std::fs::read_to_string(path)
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -91,6 +82,7 @@ mod tests {
     use crate::proto::opentelemetry::proto::metrics::v1::metric::Data as MetricData;
     use crate::proto::opentelemetry::proto::metrics::v1::number_data_point::Value as PointValue;
     use std::io::Write;
+    use std::path::PathBuf;
 
     /// Build a fixture thermal class tree under the system temp dir:
     ///

@@ -1,108 +1,104 @@
-use crate::metrics::{DataPoint, MetricBatch};
+use crate::metrics::MetricBatch;
 
 /// Collect network interface metrics from /proc/net/dev.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
-    let content = super::read_proc("/proc/net/dev");
-    collect_from(&content, batch);
+    super::read_proc_with("/proc/net/dev", |content| collect_from(content, batch));
 }
 
+#[optimize(speed)]
 fn collect_from(content: &str, batch: &mut MetricBatch) {
-    let mut io_points: Vec<DataPoint> = Vec::new();
-    let mut pkt_points: Vec<DataPoint> = Vec::new();
-    let mut err_points: Vec<DataPoint> = Vec::new();
-    let mut drop_points: Vec<DataPoint> = Vec::new();
+    let mut io_writer = batch.start_points(16);
+    let mut pkt_writer = batch.start_points(16);
+    let mut err_writer = batch.start_points(16);
+    let mut drop_writer = batch.start_points(16);
 
     for line in content.lines().skip(2) {
-        // Skip header lines
-        let iface_end = match line.find(':') {
-            Some(pos) => pos,
-            None => continue,
+        let Some((name_part, rest)) = line.split_once(':') else {
+            continue;
         };
-        let name = line[..iface_end].trim().to_string();
+        let name = name_part.trim();
         if name.is_empty() {
             continue;
         }
 
-        let fields: Vec<&str> = line[iface_end + 1..].split_ascii_whitespace().collect();
-        if fields.len() < 16 {
+        let mut fields = rest.split_ascii_whitespace();
+        let Some(f0) = fields.next() else { continue };
+        let Some(f1) = fields.next() else { continue };
+        let Some(f2) = fields.next() else { continue };
+        let Some(f3) = fields.next() else { continue };
+        // Skip rx fields 4..=7
+        let Some(f8) = fields.nth(4) else { continue };
+        let Some(f9) = fields.next() else { continue };
+        let Some(f10) = fields.next() else { continue };
+        let Some(f11) = fields.next() else { continue };
+        // Verify at least 16 fields total (fields 12..=15)
+        if fields.nth(3).is_none() {
             continue;
         }
 
-        let parse = |i: usize| -> u64 { fields.get(i).and_then(|s| s.parse().ok()).unwrap_or(0) };
+        let rx_bytes = f0.parse::<u64>().unwrap_or(0);
+        let rx_packets = f1.parse::<u64>().unwrap_or(0);
+        let rx_errs = f2.parse::<u64>().unwrap_or(0);
+        let rx_drop = f3.parse::<u64>().unwrap_or(0);
+        let tx_bytes = f8.parse::<u64>().unwrap_or(0);
+        let tx_packets = f9.parse::<u64>().unwrap_or(0);
+        let tx_errs = f10.parse::<u64>().unwrap_or(0);
+        let tx_drop = f11.parse::<u64>().unwrap_or(0);
 
-        let rx_bytes = parse(0);
-        let rx_packets = parse(1);
-        let rx_errs = parse(2);
-        let rx_drop = parse(3);
-        let tx_bytes = parse(8);
-        let tx_packets = parse(9);
-        let tx_errs = parse(10);
-        let tx_drop = parse(11);
+        io_writer.push(
+            rx_bytes as f64,
+            &[("device", name), ("direction", "receive")],
+        );
+        io_writer.push(
+            tx_bytes as f64,
+            &[("device", name), ("direction", "transmit")],
+        );
 
-        io_points.push(DataPoint {
-            value: rx_bytes as f64,
-            attrs: vec![("device", name.clone()), ("direction", "receive".into())],
-        });
-        io_points.push(DataPoint {
-            value: tx_bytes as f64,
-            attrs: vec![("device", name.clone()), ("direction", "transmit".into())],
-        });
+        pkt_writer.push(
+            rx_packets as f64,
+            &[("device", name), ("direction", "receive")],
+        );
+        pkt_writer.push(
+            tx_packets as f64,
+            &[("device", name), ("direction", "transmit")],
+        );
 
-        pkt_points.push(DataPoint {
-            value: rx_packets as f64,
-            attrs: vec![("device", name.clone()), ("direction", "receive".into())],
-        });
-        pkt_points.push(DataPoint {
-            value: tx_packets as f64,
-            attrs: vec![("device", name.clone()), ("direction", "transmit".into())],
-        });
+        err_writer.push(
+            (rx_errs + tx_errs) as f64,
+            &[("device", name), ("direction", "receive")],
+        );
+        err_writer.push(0.0, &[("device", name), ("direction", "transmit")]);
 
-        err_points.push(DataPoint {
-            value: (rx_errs + tx_errs) as f64,
-            attrs: vec![("device", name.clone()), ("direction", "receive".into())],
-        });
-        err_points.push(DataPoint {
-            value: 0.0, // tx errors already summed above; use two points for consistency
-            attrs: vec![("device", name.clone()), ("direction", "transmit".into())],
-        });
-
-        drop_points.push(DataPoint {
-            value: rx_drop as f64,
-            attrs: vec![("device", name.clone()), ("direction", "receive".into())],
-        });
-        drop_points.push(DataPoint {
-            value: tx_drop as f64,
-            attrs: vec![("device", name.clone()), ("direction", "transmit".into())],
-        });
-    }
-
-    if !io_points.is_empty() {
-        batch.add_counter("system.network.io", "Network I/O bytes", "By", &io_points);
-    }
-    if !pkt_points.is_empty() {
-        batch.add_counter(
-            "system.network.packets",
-            "Network packets",
-            "{packets}",
-            &pkt_points,
+        drop_writer.push(
+            rx_drop as f64,
+            &[("device", name), ("direction", "receive")],
+        );
+        drop_writer.push(
+            tx_drop as f64,
+            &[("device", name), ("direction", "transmit")],
         );
     }
-    if !err_points.is_empty() {
-        batch.add_counter(
-            "system.network.errors",
-            "Network errors",
-            "{errors}",
-            &err_points,
-        );
-    }
-    if !drop_points.is_empty() {
-        batch.add_counter(
-            "system.network.dropped",
-            "Network dropped packets",
-            "{packets}",
-            &drop_points,
-        );
-    }
+
+    batch.finish_counter("system.network.io", "Network I/O bytes", "By", io_writer);
+    batch.finish_counter(
+        "system.network.packets",
+        "Network packets",
+        "{packets}",
+        pkt_writer,
+    );
+    batch.finish_counter(
+        "system.network.errors",
+        "Network errors",
+        "{errors}",
+        err_writer,
+    );
+    batch.finish_counter(
+        "system.network.dropped",
+        "Network dropped packets",
+        "{packets}",
+        drop_writer,
+    );
 }
 
 #[cfg(test)]

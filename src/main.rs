@@ -58,7 +58,8 @@ struct Cli {
     exclude_mounts: String,
 }
 
-#[tokio::main]
+#[optimize(size)]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
@@ -141,6 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Get the system hostname.
+#[optimize(size)]
 fn hostname() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()

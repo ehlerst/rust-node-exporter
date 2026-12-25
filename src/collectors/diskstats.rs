@@ -1,9 +1,11 @@
-use crate::metrics::{DataPoint, MetricBatch};
+use crate::metrics::MetricBatch;
 
 /// Collect disk I/O metrics from /proc/diskstats.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch, exclude_devices: &str) {
-    let content = super::read_proc("/proc/diskstats");
-    collect_from(&content, exclude_devices, batch);
+    super::read_proc_with("/proc/diskstats", |content| {
+        collect_from(content, exclude_devices, batch)
+    });
 }
 
 /// Match a device name against exclude patterns.
@@ -11,6 +13,7 @@ pub fn collect(batch: &mut MetricBatch, exclude_devices: &str) {
 /// Patterns are comma-separated. A trailing `*` means prefix match
 /// (e.g. `loop*` matches `loop0`, `loop99`). Otherwise exact match.
 /// An empty or all-whitespace string disables filtering.
+#[optimize(speed)]
 fn device_excluded(device: &str, exclude_patterns: &str) -> bool {
     let trimmed = exclude_patterns.trim();
     if trimmed.is_empty() {
@@ -32,88 +35,84 @@ fn device_excluded(device: &str, exclude_patterns: &str) -> bool {
     false
 }
 
+#[optimize(speed)]
 fn collect_from(content: &str, exclude_devices: &str, batch: &mut MetricBatch) {
-    let mut io_points: Vec<DataPoint> = Vec::new();
-    let mut ops_points: Vec<DataPoint> = Vec::new();
-    let mut io_time_points: Vec<DataPoint> = Vec::new();
-    let mut pending_points: Vec<DataPoint> = Vec::new();
+    let mut io_writer = batch.start_points(16);
+    let mut ops_writer = batch.start_points(16);
+    let mut io_time_writer = batch.start_points(8);
+    let mut pending_writer = batch.start_points(8);
 
     for line in content.lines() {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        if fields.len() < 14 {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(_major), Some(_minor), Some(device)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
             continue;
-        }
-
-        let device = fields[2];
+        };
         if device_excluded(device, exclude_devices) {
             continue;
         }
-        let device = device.to_string();
-        let parse = |i: usize| -> u64 { fields.get(i).and_then(|s| s.parse().ok()).unwrap_or(0) };
 
-        let reads = parse(3);
-        let read_sectors = parse(5);
-        let writes = parse(7);
-        let write_sectors = parse(9);
-        let io_ticks = parse(12);
-        let io_inflight = parse(11);
+        // Remaining fields after index 2:
+        // 3: reads, 4: reads_merged, 5: read_sectors, 6: read_ms,
+        // 7: writes, 8: writes_merged, 9: write_sectors, 10: write_ms,
+        // 11: io_inflight, 12: io_ticks, 13: weighted_io_ticks
+        let Some(f3) = fields.next() else { continue };
+        let Some(_f4) = fields.next() else { continue };
+        let Some(f5) = fields.next() else { continue };
+        let Some(_f6) = fields.next() else { continue };
+        let Some(f7) = fields.next() else { continue };
+        let Some(_f8) = fields.next() else { continue };
+        let Some(f9) = fields.next() else { continue };
+        let Some(_f10) = fields.next() else { continue };
+        let Some(f11) = fields.next() else { continue };
+        let Some(f12) = fields.next() else { continue };
+        if fields.next().is_none() {
+            continue; // require at least 14 fields (index 0..=13)
+        }
 
-        io_points.push(DataPoint {
-            value: (read_sectors * 512) as f64, // sectors to bytes
-            attrs: vec![("device", device.clone()), ("direction", "read".into())],
-        });
-        io_points.push(DataPoint {
-            value: (write_sectors * 512) as f64,
-            attrs: vec![("device", device.clone()), ("direction", "write".into())],
-        });
+        let reads = f3.parse::<u64>().unwrap_or(0);
+        let read_sectors = f5.parse::<u64>().unwrap_or(0);
+        let writes = f7.parse::<u64>().unwrap_or(0);
+        let write_sectors = f9.parse::<u64>().unwrap_or(0);
+        let io_inflight = f11.parse::<u64>().unwrap_or(0);
+        let io_ticks = f12.parse::<u64>().unwrap_or(0);
 
-        ops_points.push(DataPoint {
-            value: reads as f64,
-            attrs: vec![("device", device.clone()), ("direction", "read".into())],
-        });
-        ops_points.push(DataPoint {
-            value: writes as f64,
-            attrs: vec![("device", device.clone()), ("direction", "write".into())],
-        });
-
-        io_time_points.push(DataPoint {
-            value: io_ticks as f64,
-            attrs: vec![("device", device.clone())],
-        });
-
-        pending_points.push(DataPoint {
-            value: io_inflight as f64,
-            attrs: vec![("device", device.clone())],
-        });
-    }
-
-    if !io_points.is_empty() {
-        batch.add_counter("system.disk.io", "Disk I/O bytes", "By", &io_points);
-    }
-    if !ops_points.is_empty() {
-        batch.add_counter(
-            "system.disk.operations",
-            "Disk I/O operations",
-            "{ops}",
-            &ops_points,
+        io_writer.push(
+            (read_sectors * 512) as f64,
+            &[("device", device), ("direction", "read")],
         );
-    }
-    if !io_time_points.is_empty() {
-        batch.add_counter(
-            "system.disk.io_time",
-            "Time spent on I/O",
-            "ms",
-            &io_time_points,
+        io_writer.push(
+            (write_sectors * 512) as f64,
+            &[("device", device), ("direction", "write")],
         );
+
+        ops_writer.push(reads as f64, &[("device", device), ("direction", "read")]);
+        ops_writer.push(writes as f64, &[("device", device), ("direction", "write")]);
+
+        io_time_writer.push(io_ticks as f64, &[("device", device)]);
+        pending_writer.push(io_inflight as f64, &[("device", device)]);
     }
-    if !pending_points.is_empty() {
-        batch.add_gauge(
-            "system.disk.pending_operations",
-            "In-flight I/O operations",
-            "{ops}",
-            &pending_points,
-        );
-    }
+
+    batch.finish_counter("system.disk.io", "Disk I/O bytes", "By", io_writer);
+    batch.finish_counter(
+        "system.disk.operations",
+        "Disk I/O operations",
+        "{ops}",
+        ops_writer,
+    );
+    batch.finish_counter(
+        "system.disk.io_time",
+        "Time spent on I/O",
+        "ms",
+        io_time_writer,
+    );
+    batch.finish_gauge(
+        "system.disk.pending_operations",
+        "In-flight I/O operations",
+        "{ops}",
+        pending_writer,
+    );
 }
 
 #[cfg(test)]

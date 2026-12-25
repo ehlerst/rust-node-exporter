@@ -1,30 +1,34 @@
-use crate::metrics::{DataPoint, MetricBatch};
+use crate::metrics::MetricBatch;
 
 /// Collect filesystem usage metrics from /proc/mounts + statvfs(2).
 ///
 /// `exclude_mounts` is a comma-separated list of wildcard patterns
 /// (`*` = any characters); a mount entry is skipped when its device or
 /// mountpoint matches any pattern. An empty string disables filtering.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch, exclude_mounts: &str) {
-    let mounts = super::read_proc("/proc/mounts");
-    collect_from(&mounts, exclude_mounts, batch);
+    super::read_proc_with("/proc/mounts", |mounts| {
+        collect_from(mounts, exclude_mounts, batch)
+    });
 }
 
-/// Match `text` against a pattern where `*` matches any run of characters
+/// Zero-allocation wildcard match where `*` matches any run of characters
 /// (including none) at any position: `*loop*` matches `/dev/loop0`,
 /// `tmp*` matches `tmpfs`, `*.snap` matches `foo.snap`, and a pattern
 /// without `*` requires an exact match.
+///
+/// Byte-slice matching is UTF-8 safe because `b'*'` (0x2A) is ASCII and can
+/// never appear inside a multi-byte UTF-8 sequence.
+#[optimize(speed)]
 fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
     let (mut pi, mut ti) = (0usize, 0usize);
-    // Index of the last `*` in the pattern (for backtracking) and the
-    // text position it was last extended to.
     let mut star_pi: Option<usize> = None;
     let mut ti_after_star = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
+        if pi < p.len() && p[pi] == b'*' {
             star_pi = Some(pi);
             pi += 1;
             ti_after_star = ti;
@@ -32,7 +36,6 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
             pi += 1;
             ti += 1;
         } else if let Some(sp) = star_pi {
-            // Extend the last `*` by one character and retry.
             ti_after_star += 1;
             ti = ti_after_star;
             pi = sp + 1;
@@ -40,8 +43,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    // Only trailing `*` characters may remain unmatched.
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
@@ -50,6 +52,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 /// True when a comma-separated wildcard pattern list excludes a mount entry
 /// (device or mountpoint match). An empty or all-whitespace string disables
 /// filtering.
+#[optimize(speed)]
 fn mount_excluded(device: &str, mountpoint: &str, exclude_patterns: &str) -> bool {
     let trimmed = exclude_patterns.trim();
     if trimmed.is_empty() {
@@ -67,27 +70,32 @@ fn mount_excluded(device: &str, mountpoint: &str, exclude_patterns: &str) -> boo
     false
 }
 
+#[optimize(speed)]
 fn collect_from(mounts: &str, exclude_mounts: &str, batch: &mut MetricBatch) {
-    let entries = parse_mounts(mounts);
+    let mut usage_writer = batch.start_points(12);
+    let mut inode_writer = batch.start_points(12);
+    let mut util_writer = batch.start_points(4);
 
-    let mut usage_points: Vec<DataPoint> = Vec::new();
-    let mut inode_points: Vec<DataPoint> = Vec::new();
-    let mut util_points: Vec<DataPoint> = Vec::new();
+    for line in mounts.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(device), Some(mountpoint), Some(fstype)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
 
-    for entry in &entries {
         // Skip pseudo/virtual filesystems
-        if is_pseudo_fs(&entry.fstype) {
+        if is_pseudo_fs(fstype) {
             continue;
         }
 
         // Skip loop/snap (or user-configured) mounts
-        if mount_excluded(&entry.device, &entry.mountpoint, exclude_mounts) {
+        if mount_excluded(device, mountpoint, exclude_mounts) {
             continue;
         }
 
-        let stat = match statvfs(&entry.mountpoint) {
-            Some(s) => s,
-            None => continue,
+        let Some(stat) = statvfs(mountpoint) else {
+            continue;
         };
 
         let total = stat.blocks * stat.block_size;
@@ -103,102 +111,93 @@ fn collect_from(mounts: &str, exclude_mounts: &str, batch: &mut MetricBatch) {
         let inode_free = stat.files_free;
         let inode_used = inode_total.saturating_sub(inode_free);
 
-        let device = entry.device.clone();
-        let mountpoint = entry.mountpoint.clone();
-        let fstype = entry.fstype.clone();
+        usage_writer.push(
+            total as f64,
+            &[
+                ("device", device),
+                ("mountpoint", mountpoint),
+                ("fstype", fstype),
+                ("state", "total"),
+            ],
+        );
+        usage_writer.push(
+            available as f64,
+            &[
+                ("device", device),
+                ("mountpoint", mountpoint),
+                ("fstype", fstype),
+                ("state", "available"),
+            ],
+        );
+        usage_writer.push(
+            used as f64,
+            &[
+                ("device", device),
+                ("mountpoint", mountpoint),
+                ("fstype", fstype),
+                ("state", "used"),
+            ],
+        );
 
-        usage_points.push(DataPoint {
-            value: total as f64,
-            attrs: vec![
-                ("device", device.clone()),
-                ("mountpoint", mountpoint.clone()),
-                ("fstype", fstype.clone()),
-                ("state", "total".into()),
+        inode_writer.push(
+            inode_total as f64,
+            &[
+                ("device", device),
+                ("mountpoint", mountpoint),
+                ("fstype", fstype),
+                ("state", "total"),
             ],
-        });
-        usage_points.push(DataPoint {
-            value: available as f64,
-            attrs: vec![
-                ("device", device.clone()),
-                ("mountpoint", mountpoint.clone()),
-                ("fstype", fstype.clone()),
-                ("state", "available".into()),
+        );
+        inode_writer.push(
+            inode_free as f64,
+            &[
+                ("device", device),
+                ("mountpoint", mountpoint),
+                ("fstype", fstype),
+                ("state", "free"),
             ],
-        });
-        usage_points.push(DataPoint {
-            value: used as f64,
-            attrs: vec![
-                ("device", device.clone()),
-                ("mountpoint", mountpoint.clone()),
-                ("fstype", fstype.clone()),
-                ("state", "used".into()),
+        );
+        inode_writer.push(
+            inode_used as f64,
+            &[
+                ("device", device),
+                ("mountpoint", mountpoint),
+                ("fstype", fstype),
+                ("state", "used"),
             ],
-        });
+        );
 
-        inode_points.push(DataPoint {
-            value: inode_total as f64,
-            attrs: vec![
-                ("device", device.clone()),
-                ("mountpoint", mountpoint.clone()),
-                ("fstype", fstype.clone()),
-                ("state", "total".into()),
-            ],
-        });
-        inode_points.push(DataPoint {
-            value: inode_free as f64,
-            attrs: vec![
-                ("device", device.clone()),
-                ("mountpoint", mountpoint.clone()),
-                ("fstype", fstype.clone()),
-                ("state", "free".into()),
-            ],
-        });
-        inode_points.push(DataPoint {
-            value: inode_used as f64,
-            attrs: vec![
-                ("device", device.clone()),
-                ("mountpoint", mountpoint.clone()),
-                ("fstype", fstype.clone()),
-                ("state", "used".into()),
-            ],
-        });
-
-        util_points.push(DataPoint {
-            value: utilization,
-            attrs: vec![
+        util_writer.push(
+            utilization,
+            &[
                 ("device", device),
                 ("mountpoint", mountpoint),
                 ("fstype", fstype),
             ],
-        });
+        );
     }
 
-    if !usage_points.is_empty() {
-        batch.add_gauge(
-            "system.filesystem.usage",
-            "Filesystem usage in bytes",
-            "By",
-            &usage_points,
-        );
-    }
-    if !inode_points.is_empty() {
-        batch.add_gauge(
-            "system.filesystem.inodes.usage",
-            "Filesystem inode usage",
-            "{inodes}",
-            &inode_points,
-        );
-    }
-    if !util_points.is_empty() {
-        batch.add_gauge(
-            "system.filesystem.utilization",
-            "Filesystem utilization (fraction 0-1)",
-            "1",
-            &util_points,
-        );
-    }
+    batch.finish_gauge(
+        "system.filesystem.usage",
+        "Filesystem usage in bytes",
+        "By",
+        usage_writer,
+    );
+    batch.finish_gauge(
+        "system.filesystem.inodes.usage",
+        "Filesystem inode usage",
+        "{inodes}",
+        inode_writer,
+    );
+    batch.finish_gauge(
+        "system.filesystem.utilization",
+        "Filesystem utilization (fraction 0-1)",
+        "1",
+        util_writer,
+    );
 }
 
+#[cfg(test)]
 struct MountEntry {
     device: String,
     mountpoint: String,
@@ -206,18 +205,21 @@ struct MountEntry {
 }
 
 /// Parse /proc/mounts into structured entries.
+#[cfg(test)]
 fn parse_mounts(content: &str) -> Vec<MountEntry> {
     content
         .lines()
         .filter_map(|line| {
-            let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-            if fields.len() < 3 {
+            let mut fields = line.split_ascii_whitespace();
+            let (Some(device), Some(mountpoint), Some(fstype)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
                 return None;
-            }
+            };
             Some(MountEntry {
-                device: fields[0].to_string(),
-                mountpoint: fields[1].to_string(),
-                fstype: fields[2].to_string(),
+                device: device.to_owned(),
+                mountpoint: mountpoint.to_owned(),
+                fstype: fstype.to_owned(),
             })
         })
         .collect()

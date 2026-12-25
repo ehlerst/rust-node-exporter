@@ -1,40 +1,21 @@
-use crate::metrics::{DataPoint, MetricBatch};
-use std::collections::HashMap;
+use crate::metrics::MetricBatch;
 
 /// Collect kernel statistics from /proc/stat.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
-    let content = super::read_proc("/proc/stat");
-    collect_from(&content, batch);
+    super::read_proc_with("/proc/stat", |content| collect_from(content, batch));
 }
 
-/// Parse /proc/stat lines into a flat key-value map.
-///
-/// Only lines starting with a known key (ctxt, intr, btime, processes,
-/// procs_running, procs_blocked) are kept. For `intr`, the first number
-/// after the key is the total interrupt count.
-fn parse_kernel_stat(content: &str) -> HashMap<&str, u64> {
-    let mut map = HashMap::new();
+#[cfg(test)]
+fn parse_kernel_stat(content: &str) -> std::collections::HashMap<&str, u64> {
+    let mut map = std::collections::HashMap::new();
     for line in content.lines() {
         let mut fields = line.split_ascii_whitespace();
-        let key = match fields.next() {
-            Some(k) => k,
-            None => continue,
-        };
+        let Some(key) = fields.next() else { continue };
         match key {
-            "ctxt" | "processes" | "procs_running" | "procs_blocked" => {
+            "ctxt" | "processes" | "procs_running" | "procs_blocked" | "btime" | "intr" => {
                 if let Some(val) = fields.next().and_then(|s| s.parse().ok()) {
                     map.insert(key, val);
-                }
-            }
-            "btime" => {
-                if let Some(val) = fields.next().and_then(|s| s.parse().ok()) {
-                    map.insert(key, val);
-                }
-            }
-            "intr" => {
-                // First number after "intr" is the total interrupt count
-                if let Some(total) = fields.next().and_then(|s| s.parse().ok()) {
-                    map.insert(key, total);
                 }
             }
             _ => {}
@@ -43,84 +24,75 @@ fn parse_kernel_stat(content: &str) -> HashMap<&str, u64> {
     map
 }
 
+#[optimize(speed)]
 fn collect_from(content: &str, batch: &mut MetricBatch) {
-    let map = parse_kernel_stat(content);
+    let mut ctxt = None;
+    let mut intr = None;
+    let mut btime = None;
+    let mut processes = None;
+    let mut running = None;
+    let mut blocked = None;
 
-    // Context switches (cumulative counter)
-    if let Some(ctxt) = map.get("ctxt") {
-        batch.add_counter(
+    for line in content.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(key) = fields.next() else { continue };
+        match key {
+            "ctxt" => ctxt = fields.next().and_then(|s| s.parse::<u64>().ok()),
+            "intr" => intr = fields.next().and_then(|s| s.parse::<u64>().ok()),
+            "btime" => btime = fields.next().and_then(|s| s.parse::<u64>().ok()),
+            "processes" => processes = fields.next().and_then(|s| s.parse::<u64>().ok()),
+            "procs_running" => running = fields.next().and_then(|s| s.parse::<u64>().ok()),
+            "procs_blocked" => blocked = fields.next().and_then(|s| s.parse::<u64>().ok()),
+            _ => {}
+        }
+    }
+
+    if let Some(v) = ctxt {
+        batch.add_counter_one(
             "system.cpu.context_switches",
             "Context switches",
             "{switches}",
-            &[DataPoint {
-                value: *ctxt as f64,
-                attrs: vec![],
-            }],
+            v as f64,
         );
     }
-
-    // Total interrupts (cumulative counter)
-    if let Some(intr) = map.get("intr") {
-        batch.add_counter(
+    if let Some(v) = intr {
+        batch.add_counter_one(
             "system.cpu.interrupts",
             "Interrupts serviced",
             "{interrupts}",
-            &[DataPoint {
-                value: *intr as f64,
-                attrs: vec![],
-            }],
+            v as f64,
         );
     }
-
-    // Boot time (gauge — seconds since epoch)
-    if let Some(btime) = map.get("btime") {
-        batch.add_gauge(
+    if let Some(v) = btime {
+        batch.add_gauge_one(
             "system.boot_time",
             "System boot time (Unix epoch seconds)",
             "s",
-            &[DataPoint {
-                value: *btime as f64,
-                attrs: vec![],
-            }],
+            v as f64,
         );
     }
-
-    // Processes created (cumulative counter)
-    if let Some(processes) = map.get("processes") {
-        batch.add_counter(
+    if let Some(v) = processes {
+        batch.add_counter_one(
             "system.processes.created",
             "Processes created since boot",
             "{processes}",
-            &[DataPoint {
-                value: *processes as f64,
-                attrs: vec![],
-            }],
+            v as f64,
         );
     }
-
-    // Runnable processes (gauge)
-    if let Some(running) = map.get("procs_running") {
-        batch.add_gauge(
+    if let Some(v) = running {
+        batch.add_gauge_one(
             "system.processes.running",
             "Currently runnable processes",
             "{processes}",
-            &[DataPoint {
-                value: *running as f64,
-                attrs: vec![],
-            }],
+            v as f64,
         );
     }
-
-    // Blocked processes (gauge)
-    if let Some(blocked) = map.get("procs_blocked") {
-        batch.add_gauge(
+    if let Some(v) = blocked {
+        batch.add_gauge_one(
             "system.processes.blocked",
             "Currently blocked processes",
             "{processes}",
-            &[DataPoint {
-                value: *blocked as f64,
-                attrs: vec![],
-            }],
+            v as f64,
         );
     }
 }

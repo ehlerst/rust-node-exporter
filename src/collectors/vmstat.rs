@@ -1,78 +1,69 @@
-use crate::metrics::{DataPoint, MetricBatch};
-use std::collections::HashMap;
+use crate::metrics::MetricBatch;
 
 /// Collect virtual memory statistics from /proc/vmstat.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
-    let content = super::read_proc("/proc/vmstat");
-    collect_from(&content, batch);
+    super::read_proc_with("/proc/vmstat", |content| collect_from(content, batch));
 }
 
+#[optimize(speed)]
 fn collect_from(content: &str, batch: &mut MetricBatch) {
-    let map = parse_vmstat(content);
+    let mut pgin = 0u64;
+    let mut pgout = 0u64;
+    let mut pgfault = 0u64;
+    let mut pgmajfault = 0u64;
+    let mut pswpin = 0u64;
+    let mut pswpout = 0u64;
 
-    // Paging operations (pgpgin, pgpgout)
-    let pgin = map.get("pgpgin").copied().unwrap_or(0);
-    let pgout = map.get("pgpgout").copied().unwrap_or(0);
+    for line in content.lines() {
+        let mut parts = line.split_ascii_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let val = match key {
+            "pgpgin" | "pgpgout" | "pgfault" | "pgmajfault" | "pswpin" | "pswpout" => {
+                parts.next().and_then(|s| s.parse().ok()).unwrap_or(0)
+            }
+            _ => continue,
+        };
+        match key {
+            "pgpgin" => pgin = val,
+            "pgpgout" => pgout = val,
+            "pgfault" => pgfault = val,
+            "pgmajfault" => pgmajfault = val,
+            "pswpin" => pswpin = val,
+            "pswpout" => pswpout = val,
+            _ => {}
+        }
+    }
 
-    batch.add_counter(
+    let mut ops = batch.start_points(2);
+    ops.push(pgin as f64, &[("direction", "in")]);
+    ops.push(pgout as f64, &[("direction", "out")]);
+    batch.finish_counter(
         "system.paging.operations",
         "Paging operations",
         "{ops}",
-        &[
-            DataPoint {
-                value: pgin as f64,
-                attrs: vec![("direction", "in".into())],
-            },
-            DataPoint {
-                value: pgout as f64,
-                attrs: vec![("direction", "out".into())],
-            },
-        ],
+        ops,
     );
 
-    // Page faults
-    let pgfault = map.get("pgfault").copied().unwrap_or(0);
-    let pgmajfault = map.get("pgmajfault").copied().unwrap_or(0);
+    let mut faults = batch.start_points(2);
+    faults.push(pgfault as f64, &[("type", "minor")]);
+    faults.push(pgmajfault as f64, &[("type", "major")]);
+    batch.finish_counter("system.paging.faults", "Page faults", "{faults}", faults);
 
-    batch.add_counter(
-        "system.paging.faults",
-        "Page faults",
-        "{faults}",
-        &[
-            DataPoint {
-                value: pgfault as f64,
-                attrs: vec![("type", "minor".into())],
-            },
-            DataPoint {
-                value: pgmajfault as f64,
-                attrs: vec![("type", "major".into())],
-            },
-        ],
-    );
-
-    // Swap in/out
-    let pswpin = map.get("pswpin").copied().unwrap_or(0);
-    let pswpout = map.get("pswpout").copied().unwrap_or(0);
-
-    batch.add_counter(
+    let mut swap = batch.start_points(2);
+    swap.push(pswpin as f64, &[("direction", "in")]);
+    swap.push(pswpout as f64, &[("direction", "out")]);
+    batch.finish_counter(
         "system.paging.swap_operations",
         "Swap operations",
         "{ops}",
-        &[
-            DataPoint {
-                value: pswpin as f64,
-                attrs: vec![("direction", "in".into())],
-            },
-            DataPoint {
-                value: pswpout as f64,
-                attrs: vec![("direction", "out".into())],
-            },
-        ],
+        swap,
     );
 }
 
-fn parse_vmstat(content: &str) -> HashMap<&str, u64> {
-    let mut map = HashMap::new();
+#[cfg(test)]
+fn parse_vmstat(content: &str) -> std::collections::HashMap<&str, u64> {
+    let mut map = std::collections::HashMap::new();
     for line in content.lines() {
         let mut parts = line.split_ascii_whitespace();
         let key = parts.next().unwrap_or("");
