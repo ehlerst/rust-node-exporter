@@ -92,7 +92,7 @@ jobs:
           fi
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
 

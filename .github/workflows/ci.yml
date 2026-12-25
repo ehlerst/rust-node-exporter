@@ -19,7 +19,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
 
       - name: Check formatting
         run: $CARGO fmt --check
