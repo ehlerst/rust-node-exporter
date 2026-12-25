@@ -1,5 +1,5 @@
-use crate::metrics::{DataPoint, MetricBatch};
-use std::path::{Path, PathBuf};
+use crate::metrics::MetricBatch;
+use std::path::Path;
 
 /// Collect hardware-monitoring (hwmon) sensor metrics from /sys/class/hwmon.
 ///
@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 /// and voltage (`in*_input`, millivolts) sensors along with their optional
 /// `<sensor>_label` files and the chip `name` file. Pure `std::fs` — no
 /// libsensors FFI or bindgen.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
     collect_from(Path::new("/sys/class/hwmon"), batch);
 }
@@ -15,50 +16,55 @@ pub fn collect(batch: &mut MetricBatch) {
 ///
 /// Exposed as `pub(crate)` so unit tests can point it at a fixture tree
 /// under a temporary directory instead of the live system.
+#[optimize(speed)]
 pub(crate) fn collect_from(root: &Path, batch: &mut MetricBatch) {
-    let chips = match read_dir_paths(root) {
-        Some(chips) => chips,
-        None => return,
+    let Ok(chips) = std::fs::read_dir(root) else {
+        return;
     };
 
-    let mut temp_points: Vec<DataPoint> = Vec::new();
-    let mut fan_points: Vec<DataPoint> = Vec::new();
-    let mut volt_points: Vec<DataPoint> = Vec::new();
+    let mut temp_writer = batch.start_points(16);
+    let mut fan_writer = batch.start_points(8);
+    let mut volt_writer = batch.start_points(8);
+    let mut chip_buf = String::with_capacity(32);
+    let mut label_name_buf = String::with_capacity(32);
+    let mut label_val_buf = String::with_capacity(32);
 
-    for dir in &chips {
+    for entry in chips.flatten() {
+        let mut dir = entry.path();
         if !dir.is_dir() {
             continue;
         }
 
         // Chip name from the `name` attribute file; fall back to the
         // directory name (e.g. "hwmon0") if it is missing or empty.
-        let mut chip = read_sysfile(&dir.join("name"));
-        if chip.is_empty() {
-            chip = dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+        chip_buf.clear();
+        dir.push("name");
+        super::read_file_with(&dir, |s| chip_buf.push_str(s.trim()));
+        dir.pop();
+        if chip_buf.is_empty()
+            && let Some(n) = dir.file_name()
+        {
+            chip_buf.push_str(&n.to_string_lossy());
         }
 
-        let files = match read_dir_paths(dir) {
-            Some(files) => files,
-            None => continue,
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
         };
 
-        for file in &files {
-            let fname = match file.file_name().and_then(|n| n.to_str()) {
-                Some(s) => s,
-                None => continue,
+        for file_entry in files.flatten() {
+            let os_name = file_entry.file_name();
+            let Some(fname) = os_name.to_str() else {
+                continue;
             };
-            let (kind, sensor) = match parse_sensor_name(fname) {
-                Some(x) => x,
-                None => continue,
+            let Some((kind, sensor)) = parse_sensor_name_ref(fname) else {
+                continue;
             };
 
-            let raw = read_sysfile(file);
-            let raw_value = match raw.parse::<f64>() {
-                Ok(v) => v,
-                Err(_) => continue,
+            dir.push(fname);
+            let raw_value = super::read_file_with(&dir, |s| s.trim().parse::<f64>().ok());
+            dir.pop();
+            let Some(raw_value) = raw_value else {
+                continue;
             };
 
             let value = match kind {
@@ -67,47 +73,52 @@ pub(crate) fn collect_from(root: &Path, batch: &mut MetricBatch) {
                 SensorKind::Voltage => raw_value / 1000.0,     // millivolts -> V
             };
 
-            let mut attrs: Vec<(&'static str, String)> = Vec::with_capacity(3);
-            attrs.push(("sensor", sensor.clone()));
-            attrs.push(("chip", chip.clone()));
-            let label = read_sysfile(&dir.join(format!("{sensor}_label")));
-            if !label.is_empty() {
-                attrs.push(("label", label));
-            }
+            label_name_buf.clear();
+            label_name_buf.push_str(sensor);
+            label_name_buf.push_str("_label");
+            label_val_buf.clear();
+            dir.push(&label_name_buf);
+            super::read_file_with(&dir, |s| label_val_buf.push_str(s.trim()));
+            dir.pop();
 
-            let point = DataPoint { value, attrs };
-            match kind {
-                SensorKind::Temperature => temp_points.push(point),
-                SensorKind::Fan => fan_points.push(point),
-                SensorKind::Voltage => volt_points.push(point),
+            let writer = match kind {
+                SensorKind::Temperature => &mut temp_writer,
+                SensorKind::Fan => &mut fan_writer,
+                SensorKind::Voltage => &mut volt_writer,
+            };
+            if label_val_buf.is_empty() {
+                writer.push(value, &[("sensor", sensor), ("chip", chip_buf.as_str())]);
+            } else {
+                writer.push(
+                    value,
+                    &[
+                        ("sensor", sensor),
+                        ("chip", chip_buf.as_str()),
+                        ("label", label_val_buf.as_str()),
+                    ],
+                );
             }
         }
     }
 
-    if !temp_points.is_empty() {
-        batch.add_gauge(
-            "system.physical_entity.temperature",
-            "Hardware sensor temperature",
-            "Cel",
-            &temp_points,
-        );
-    }
-    if !fan_points.is_empty() {
-        batch.add_gauge(
-            "system.physical_entity.fan_speed",
-            "Hardware fan speed",
-            "RPM",
-            &fan_points,
-        );
-    }
-    if !volt_points.is_empty() {
-        batch.add_gauge(
-            "system.physical_entity.voltage",
-            "Hardware sensor voltage",
-            "V",
-            &volt_points,
-        );
-    }
+    batch.finish_gauge(
+        "system.physical_entity.temperature",
+        "Hardware sensor temperature",
+        "Cel",
+        temp_writer,
+    );
+    batch.finish_gauge(
+        "system.physical_entity.fan_speed",
+        "Hardware fan speed",
+        "RPM",
+        fan_writer,
+    );
+    batch.finish_gauge(
+        "system.physical_entity.voltage",
+        "Hardware sensor voltage",
+        "V",
+        volt_writer,
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,12 +128,9 @@ enum SensorKind {
     Voltage,
 }
 
-/// Parse a hwmon attribute file name like `temp2_input` into
-/// `(kind, sensor-name)` where the sensor name is `temp2`.
-///
-/// Returns `None` for anything that is not an input file we track
-/// (e.g. `temp1_label`, `update_interval`, `name`).
-fn parse_sensor_name(fname: &str) -> Option<(SensorKind, String)> {
+/// Zero-allocation parser for hwmon attribute file names like `temp2_input`.
+#[optimize(speed)]
+fn parse_sensor_name_ref(fname: &str) -> Option<(SensorKind, &str)> {
     let body = fname.strip_suffix("_input")?;
     let (kind, prefix_len) = if body.starts_with("temp") {
         (SensorKind::Temperature, 4)
@@ -138,21 +146,12 @@ fn parse_sensor_name(fname: &str) -> Option<(SensorKind, String)> {
     if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some((kind, body.to_owned()))
+    Some((kind, body))
 }
 
-/// Read directory entries into paths, skipping unreadable entries.
-fn read_dir_paths(dir: &Path) -> Option<Vec<PathBuf>> {
-    std::fs::read_dir(dir)
-        .ok()
-        .map(|entries| entries.filter_map(|e| e.ok().map(|e| e.path())).collect())
-}
-
-/// Read a sysfs attribute file, trimmed; empty string on any error.
-fn read_sysfile(path: &Path) -> String {
-    std::fs::read_to_string(path)
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
+#[cfg(test)]
+fn parse_sensor_name(fname: &str) -> Option<(SensorKind, String)> {
+    parse_sensor_name_ref(fname).map(|(k, s)| (k, s.to_owned()))
 }
 
 #[cfg(test)]
@@ -164,6 +163,7 @@ mod tests {
     use crate::proto::opentelemetry::proto::metrics::v1::metric::Data as MetricData;
     use crate::proto::opentelemetry::proto::metrics::v1::number_data_point::Value as PointValue;
     use std::io::Write;
+    use std::path::PathBuf;
 
     /// Build a fixture hwmon tree under the system temp dir:
     ///

@@ -1,4 +1,6 @@
-use crate::metrics::{DataPoint, MetricBatch};
+#[cfg(test)]
+use crate::metrics::DataPoint;
+use crate::metrics::MetricBatch;
 
 // ---------------------------------------------------------------------------
 // Pure helper: convert a synthetic timex-like struct into metric data points.
@@ -34,6 +36,7 @@ impl TimexSnapshot {
 
     /// Convert the snapshot into a slice of `DataPoint`s suitable for
     /// `MetricBatch::add_gauge`.
+    #[cfg(test)]
     pub fn to_data_points(self) -> Vec<DataPoint> {
         vec![
             DataPoint {
@@ -92,33 +95,35 @@ pub fn collect(batch: &mut MetricBatch) {
         status: tx.status,
     };
 
-    let points = snap.to_data_points();
-    let names: [&str; 5] = [
-        "system.clock.offset",
-        "system.clock.max_error",
-        "system.clock.estimated_error",
-        "system.clock.frequency_offset",
-        "system.clock.status",
+    let values: [f64; 5] = [
+        (snap.offset_us as f64) / 1_000_000.0,
+        (snap.maxerror_us as f64) / 1_000_000.0,
+        (snap.esterror_us as f64) / 1_000_000.0,
+        (snap.freq_scaled as f64) / 65536.0,
+        if snap.is_synchronized() { 1.0 } else { 0.0 },
     ];
-    let descriptions: [&str; 5] = [
-        "Clock offset between local and reference clock",
-        "Maximum clock error",
-        "Estimated clock error",
-        "Clock frequency offset",
-        "Clock synchronization status (1 = synchronized)",
+    let specs: [(&str, &str, &str); 5] = [
+        (
+            "system.clock.offset",
+            "Clock offset between local and reference clock",
+            "s",
+        ),
+        ("system.clock.max_error", "Maximum clock error", "s"),
+        ("system.clock.estimated_error", "Estimated clock error", "s"),
+        (
+            "system.clock.frequency_offset",
+            "Clock frequency offset",
+            "ppm",
+        ),
+        (
+            "system.clock.status",
+            "Clock synchronization status (1 = synchronized)",
+            "1",
+        ),
     ];
-    let units: [&str; 5] = ["s", "s", "s", "ppm", "1"];
 
-    for i in 0..5 {
-        batch.add_gauge(
-            names[i],
-            descriptions[i],
-            units[i],
-            &[DataPoint {
-                value: points[i].value,
-                attrs: vec![],
-            }],
-        );
+    for ((name, desc, unit), value) in specs.into_iter().zip(values) {
+        batch.add_gauge_one(name, desc, unit, value);
     }
 }
 

@@ -1,10 +1,11 @@
-use crate::metrics::{DataPoint, MetricBatch};
-use std::path::{Path, PathBuf};
+use crate::metrics::MetricBatch;
+use std::path::Path;
 
 /// Collect CPU frequency metrics from `/sys/devices/system/cpu/cpu*/cpufreq`.
 ///
 /// Reads `scaling_cur_freq`, `scaling_min_freq`, and `scaling_max_freq`
 /// (kilohertz) and converts them to hertz.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
     collect_from(Path::new("/sys/devices/system/cpu"), batch);
 }
@@ -13,68 +14,50 @@ pub fn collect(batch: &mut MetricBatch) {
 /// tests point this at a fixture tree under a temporary directory instead
 /// of the live system). Each `cpuN` subdirectory may hold a `cpufreq`
 /// directory with the frequency attribute files.
+#[optimize(speed)]
 pub(crate) fn collect_from(root: &Path, batch: &mut MetricBatch) {
-    let entries = match read_dir_paths(root) {
-        Some(entries) => entries,
-        None => return,
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
     };
 
-    let mut points: Vec<DataPoint> = Vec::new();
+    let mut writer = batch.start_points(48);
 
-    for dir in &entries {
-        let cpu_name = match dir.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
-            None => continue,
+    for entry in entries.flatten() {
+        let os_name = entry.file_name();
+        let Some(cpu_name) = os_name.to_str() else {
+            continue;
         };
         if !is_cpu_dir(cpu_name) {
             continue;
         }
 
-        let cpufreq = dir.join("cpufreq");
+        let mut path = entry.path();
+        path.push("cpufreq");
         for (kind, file) in [
             ("current", "scaling_cur_freq"),
             ("min", "scaling_min_freq"),
             ("max", "scaling_max_freq"),
         ] {
-            let raw = read_sysfile(&cpufreq.join(file));
-            let khz = match raw.parse::<f64>() {
-                Ok(v) => v,
-                Err(_) => continue, // file missing or unreadable — skip
-            };
-            points.push(DataPoint {
-                value: khz * 1000.0, // kilohertz -> hertz
-                attrs: vec![("cpu", cpu_name.to_owned()), ("kind", kind.to_owned())],
-            });
+            path.push(file);
+            let khz = super::read_file_with(&path, |s| s.trim().parse::<f64>().ok());
+            path.pop();
+            if let Some(khz) = khz {
+                writer.push(khz * 1000.0, &[("cpu", cpu_name), ("kind", kind)]);
+            }
         }
     }
 
-    if !points.is_empty() {
-        batch.add_gauge("system.cpu.frequency", "CPU frequency", "Hz", &points);
-    }
+    batch.finish_gauge("system.cpu.frequency", "CPU frequency", "Hz", writer);
 }
 
 /// True for CPU directory names like `cpu0`, `cpu12` — the prefix `cpu`
 /// followed by one or more ASCII digits.
+#[optimize(speed)]
 fn is_cpu_dir(name: &str) -> bool {
-    let digits = match name.strip_prefix("cpu") {
-        Some(d) => d,
-        None => return false,
+    let Some(digits) = name.strip_prefix("cpu") else {
+        return false;
     };
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Read directory entries into paths, skipping unreadable entries.
-fn read_dir_paths(dir: &Path) -> Option<Vec<PathBuf>> {
-    std::fs::read_dir(dir)
-        .ok()
-        .map(|entries| entries.filter_map(|e| e.ok().map(|e| e.path())).collect())
-}
-
-/// Read a sysfs attribute file, trimmed; empty string on any error.
-fn read_sysfile(path: &Path) -> String {
-    std::fs::read_to_string(path)
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -85,6 +68,7 @@ mod tests {
     use crate::proto::opentelemetry::proto::metrics::v1::metric::Data as MetricData;
     use crate::proto::opentelemetry::proto::metrics::v1::number_data_point::Value as PointValue;
     use std::io::Write;
+    use std::path::PathBuf;
 
     /// Build a fixture CPU tree under the system temp dir:
     ///

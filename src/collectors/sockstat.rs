@@ -1,127 +1,123 @@
-use crate::metrics::{DataPoint, MetricBatch};
-use std::collections::HashMap;
+use crate::metrics::MetricBatch;
 
 /// Collect socket statistics from /proc/net/sockstat and /proc/net/sockstat6.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
-    let content = super::read_proc("/proc/net/sockstat");
-    let content6 = super::read_proc("/proc/net/sockstat6");
-    collect_from(&content, &content6, batch);
+    let mut writer = batch.start_points(10);
+    super::read_proc_with("/proc/net/sockstat", |content| {
+        parse_sockstat_into(content, &mut writer);
+    });
+    super::read_proc_with("/proc/net/sockstat6", |content6| {
+        parse_sockstat_into(content6, &mut writer);
+    });
+    batch.finish_gauge(
+        "system.network.sockets",
+        "Socket counts by protocol and state",
+        "{sockets}",
+        writer,
+    );
 }
 
-/// Parse /proc/net/sockstat content into a flat key-value map.
-///
-/// Each line is "PREFIX: key1 val1 key2 val2 ...". Keys are stored as
-/// "PREFIX.key" so TCP inuse becomes "TCP.inuse", etc.
-fn parse_sockstat(content: &str) -> HashMap<String, u64> {
-    let mut map = HashMap::new();
+#[cfg(test)]
+fn parse_sockstat(content: &str) -> std::collections::HashMap<String, u64> {
+    let mut map = std::collections::HashMap::new();
     for line in content.lines() {
         let line = line.trim();
-        if line.is_empty() {
+        let Some((prefix, rest)) = line.split_once(':') else {
             continue;
-        }
-        let (prefix, rest) = match line.split_once(':') {
-            Some(p) => p,
-            None => continue,
         };
         let prefix = prefix.trim().to_lowercase();
-        let mut parts = rest.split_ascii_whitespace().peekable();
+        let mut parts = rest.split_ascii_whitespace();
         while let (Some(key), Some(val)) = (parts.next(), parts.next()) {
-            let full_key = format!("{}.{}", prefix, key.to_lowercase());
             if let Ok(v) = val.parse::<u64>() {
-                map.insert(full_key, v);
+                map.insert(format!("{prefix}.{}", key.to_lowercase()), v);
             }
         }
     }
     map
 }
 
+#[optimize(speed)]
+fn parse_sockstat_into(content: &str, writer: &mut crate::metrics::PointWriter) {
+    for line in content.lines() {
+        let line = line.trim();
+        let Some((prefix, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let prefix = prefix.trim();
+        let mut parts = rest.split_ascii_whitespace();
+
+        if prefix.eq_ignore_ascii_case("sockets") {
+            while let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                if k.eq_ignore_ascii_case("used")
+                    && let Ok(val) = v.parse::<u64>()
+                {
+                    writer.push(val as f64, &[("protocol", "all"), ("state", "used")]);
+                }
+            }
+        } else if prefix.eq_ignore_ascii_case("tcp") {
+            while let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                let state = if k.eq_ignore_ascii_case("inuse") {
+                    "inuse"
+                } else if k.eq_ignore_ascii_case("orphan") {
+                    "orphan"
+                } else if k.eq_ignore_ascii_case("tw") {
+                    "tw"
+                } else if k.eq_ignore_ascii_case("alloc") {
+                    "alloc"
+                } else if k.eq_ignore_ascii_case("mem") {
+                    "mem"
+                } else {
+                    continue;
+                };
+                if let Ok(val) = v.parse::<u64>() {
+                    writer.push(val as f64, &[("protocol", "tcp"), ("state", state)]);
+                }
+            }
+        } else if prefix.eq_ignore_ascii_case("udp") {
+            while let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                let state = if k.eq_ignore_ascii_case("inuse") {
+                    "inuse"
+                } else if k.eq_ignore_ascii_case("mem") {
+                    "mem"
+                } else {
+                    continue;
+                };
+                if let Ok(val) = v.parse::<u64>() {
+                    writer.push(val as f64, &[("protocol", "udp"), ("state", state)]);
+                }
+            }
+        } else if prefix.eq_ignore_ascii_case("tcp6") {
+            while let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                if k.eq_ignore_ascii_case("inuse")
+                    && let Ok(val) = v.parse::<u64>()
+                {
+                    writer.push(val as f64, &[("protocol", "tcp6"), ("state", "inuse")]);
+                }
+            }
+        } else if prefix.eq_ignore_ascii_case("udp6") {
+            while let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                if k.eq_ignore_ascii_case("inuse")
+                    && let Ok(val) = v.parse::<u64>()
+                {
+                    writer.push(val as f64, &[("protocol", "udp6"), ("state", "inuse")]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn collect_from(sockstat_content: &str, sockstat6_content: &str, batch: &mut MetricBatch) {
-    let mut map = parse_sockstat(sockstat_content);
-    // Merge sockstat6 entries (TCP6, UDP6)
-    for (k, v) in parse_sockstat(sockstat6_content) {
-        map.insert(k, v);
-    }
-
-    let mut points: Vec<DataPoint> = Vec::new();
-
-    // sockets_used
-    if let Some(used) = map.get("sockets.used") {
-        points.push(DataPoint {
-            value: *used as f64,
-            attrs: vec![("protocol", "all".into()), ("state", "used".into())],
-        });
-    }
-
-    // TCP metrics
-    if let Some(inuse) = map.get("tcp.inuse") {
-        points.push(DataPoint {
-            value: *inuse as f64,
-            attrs: vec![("protocol", "tcp".into()), ("state", "inuse".into())],
-        });
-    }
-    if let Some(orphan) = map.get("tcp.orphan") {
-        points.push(DataPoint {
-            value: *orphan as f64,
-            attrs: vec![("protocol", "tcp".into()), ("state", "orphan".into())],
-        });
-    }
-    if let Some(tw) = map.get("tcp.tw") {
-        points.push(DataPoint {
-            value: *tw as f64,
-            attrs: vec![("protocol", "tcp".into()), ("state", "tw".into())],
-        });
-    }
-    if let Some(alloc) = map.get("tcp.alloc") {
-        points.push(DataPoint {
-            value: *alloc as f64,
-            attrs: vec![("protocol", "tcp".into()), ("state", "alloc".into())],
-        });
-    }
-    if let Some(mem) = map.get("tcp.mem") {
-        points.push(DataPoint {
-            value: *mem as f64,
-            attrs: vec![("protocol", "tcp".into()), ("state", "mem".into())],
-        });
-    }
-
-    // UDP metrics
-    if let Some(inuse) = map.get("udp.inuse") {
-        points.push(DataPoint {
-            value: *inuse as f64,
-            attrs: vec![("protocol", "udp".into()), ("state", "inuse".into())],
-        });
-    }
-    if let Some(mem) = map.get("udp.mem") {
-        points.push(DataPoint {
-            value: *mem as f64,
-            attrs: vec![("protocol", "udp".into()), ("state", "mem".into())],
-        });
-    }
-
-    // TCP6
-    if let Some(inuse) = map.get("tcp6.inuse") {
-        points.push(DataPoint {
-            value: *inuse as f64,
-            attrs: vec![("protocol", "tcp6".into()), ("state", "inuse".into())],
-        });
-    }
-
-    // UDP6
-    if let Some(inuse) = map.get("udp6.inuse") {
-        points.push(DataPoint {
-            value: *inuse as f64,
-            attrs: vec![("protocol", "udp6".into()), ("state", "inuse".into())],
-        });
-    }
-
-    if !points.is_empty() {
-        batch.add_gauge(
-            "system.network.sockets",
-            "Socket counts by protocol and state",
-            "{sockets}",
-            &points,
-        );
-    }
+    let mut writer = batch.start_points(10);
+    parse_sockstat_into(sockstat_content, &mut writer);
+    parse_sockstat_into(sockstat6_content, &mut writer);
+    batch.finish_gauge(
+        "system.network.sockets",
+        "Socket counts by protocol and state",
+        "{sockets}",
+        writer,
+    );
 }
 
 #[cfg(test)]

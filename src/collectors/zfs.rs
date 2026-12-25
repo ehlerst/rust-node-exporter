@@ -1,10 +1,13 @@
-use crate::metrics::{DataPoint, MetricBatch};
+#[cfg(test)]
+use crate::metrics::DataPoint;
+use crate::metrics::{MetricBatch, PointWriter};
 use std::path::Path;
 
 /// Collect ZFS metrics from /proc/spl/kstat/zfs.
 ///
 /// Gracefully no-ops when the directory is absent (ZFS not loaded).
 /// Pure `std::fs` — no FFI, no shelling out.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
     let root = Path::new("/proc/spl/kstat/zfs");
     if !root.is_dir() {
@@ -19,114 +22,94 @@ pub fn collect(batch: &mut MetricBatch) {
 ///
 /// Exposed as `pub(crate)` so unit tests can point it at a fixture tree
 /// under a temporary directory instead of the live system.
+#[optimize(speed)]
 pub(crate) fn collect_from(root: &Path, batch: &mut MetricBatch) {
     // ARC statistics
-    let arcstats = read_file(&root.join("arcstats"));
-    if !arcstats.is_empty() {
-        parse_arcstats(&arcstats, batch);
-    }
+    super::read_file_with(root.join("arcstats"), |arcstats| {
+        let trimmed = arcstats.trim();
+        if !trimmed.is_empty() {
+            parse_arcstats(trimmed, batch);
+        }
+    });
 
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect::<Vec<_>>(),
-        Err(_) => return,
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
     };
 
-    let mut io_points: Vec<DataPoint> = Vec::new();
-    let mut op_points: Vec<DataPoint> = Vec::new();
-    let mut state_points: Vec<DataPoint> = Vec::new();
+    let mut io_writer = batch.start_points(8);
+    let mut op_writer = batch.start_points(8);
+    let mut state_writer = batch.start_points(4);
 
-    for dir in &entries {
+    for entry in entries.flatten() {
+        let mut dir = entry.path();
         if !dir.is_dir() {
             continue;
         }
-        let pool = match dir.file_name().and_then(|n| n.to_str()) {
-            Some(name) => name.to_owned(),
-            None => continue,
+        let os_name = entry.file_name();
+        let Some(pool) = os_name.to_str() else {
+            continue;
         };
 
         // Modern OpenZFS uses <pool>/iostats (3-column name type data).
         // Fall back to legacy <pool>/io (4-column value name type mtime) if absent.
-        let iostats_file = dir.join("iostats");
-        if iostats_file.is_file() {
-            parse_pool_iostats(
-                &read_file(&iostats_file),
-                &pool,
-                &mut io_points,
-                &mut op_points,
-            );
+        dir.push("iostats");
+        if dir.is_file() {
+            super::read_file_with(&dir, |content| {
+                parse_pool_iostats_into(content.trim(), pool, &mut io_writer, &mut op_writer);
+            });
+            dir.pop();
         } else {
-            let io_file = dir.join("io");
-            if io_file.is_file() {
-                parse_pool_io(&read_file(&io_file), &pool, &mut io_points, &mut op_points);
-            }
-        }
-
-        let state_file = dir.join("state");
-        if state_file.is_file() {
-            let state = read_file(&state_file);
-            if !state.is_empty() {
-                state_points.push(DataPoint {
-                    value: 1.0,
-                    attrs: vec![("pool", pool.clone()), ("state", state)],
+            dir.pop();
+            dir.push("io");
+            if dir.is_file() {
+                super::read_file_with(&dir, |content| {
+                    parse_pool_io_into(content.trim(), pool, &mut io_writer, &mut op_writer);
                 });
             }
+            dir.pop();
+        }
+
+        dir.push("state");
+        if dir.is_file() {
+            super::read_file_with(&dir, |raw| {
+                let state = raw.trim();
+                if !state.is_empty() {
+                    state_writer.push(1.0, &[("pool", pool), ("state", state)]);
+                }
+            });
         }
     }
 
-    if !io_points.is_empty() {
-        batch.add_counter("system.zfs.pool.io", "ZFS pool I/O bytes", "By", &io_points);
-    }
-    if !op_points.is_empty() {
-        batch.add_counter(
-            "system.zfs.pool.operations",
-            "ZFS pool I/O operations",
-            "{operations}",
-            &op_points,
-        );
-    }
-    if !state_points.is_empty() {
-        batch.add_gauge(
-            "system.zfs.pool.state",
-            "ZFS pool state",
-            "1",
-            &state_points,
-        );
-    }
+    batch.finish_counter("system.zfs.pool.io", "ZFS pool I/O bytes", "By", io_writer);
+    batch.finish_counter(
+        "system.zfs.pool.operations",
+        "ZFS pool I/O operations",
+        "{operations}",
+        op_writer,
+    );
+    batch.finish_gauge("system.zfs.pool.state", "ZFS pool state", "1", state_writer);
 }
 
 /// Parse the content of /proc/spl/kstat/zfs/arcstats and record ARC
 /// metrics into `batch`.
-///
-/// Real Linux OpenZFS uses a 3-column `name type data` format with two
-/// header lines (a numeric metadata line followed by `name type data`).
-/// We skip the header lines, then match `size`, `c_max` (gauge
-/// `system.zfs.arc.size` with attribute `state` ∈ {size,c_max}) and
-/// `hits`, `misses` (cumulative counters `system.zfs.arc.hits` /
-/// `system.zfs.arc.misses`). The on-disk field is spelled `misses` on
-/// modern OpenZFS; `miss` is accepted as a compatibility alias.
+#[optimize(speed)]
 pub(crate) fn parse_arcstats(content: &str, batch: &mut MetricBatch) {
     let mut size: Option<u64> = None;
     let mut c_max: Option<u64> = None;
     let mut hits: Option<u64> = None;
     let mut misses: Option<u64> = None;
 
-    for (line_num, line) in content.lines().enumerate() {
-        // Skip the two header lines (numeric metadata + "name type data").
-        if line_num < 2 {
+    for line in content.lines().skip(2) {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(name) = fields.next() else { continue };
+        let Some(_ty) = fields.next() else { continue };
+        let Some(val_str) = fields.next() else {
             continue;
-        }
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        if fields.len() < 3 {
-            continue;
-        }
-        // 3-column format: name type data
-        let value: u64 = match fields[2].parse() {
-            Ok(v) => v,
-            Err(_) => continue,
         };
-        match fields[0] {
+        let Ok(value) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match name {
             "size" => size = Some(value),
             "c_max" => c_max = Some(value),
             "hits" => hits = Some(value),
@@ -136,109 +119,98 @@ pub(crate) fn parse_arcstats(content: &str, batch: &mut MetricBatch) {
         }
     }
 
-    let mut size_points: Vec<DataPoint> = Vec::new();
+    let mut size_writer = batch.start_points(2);
     if let Some(v) = size {
-        size_points.push(DataPoint {
-            value: v as f64,
-            attrs: vec![("state", "size".into())],
-        });
+        size_writer.push(v as f64, &[("state", "size")]);
     }
     if let Some(v) = c_max {
-        size_points.push(DataPoint {
-            value: v as f64,
-            attrs: vec![("state", "c_max".into())],
-        });
+        size_writer.push(v as f64, &[("state", "c_max")]);
     }
-    if !size_points.is_empty() {
-        batch.add_gauge("system.zfs.arc.size", "ZFS ARC size", "By", &size_points);
-    }
+    batch.finish_gauge("system.zfs.arc.size", "ZFS ARC size", "By", size_writer);
     if let Some(v) = hits {
-        batch.add_counter(
-            "system.zfs.arc.hits",
-            "ZFS ARC hits",
-            "{hits}",
-            &[DataPoint {
-                value: v as f64,
-                attrs: vec![],
-            }],
-        );
+        batch.add_counter_one("system.zfs.arc.hits", "ZFS ARC hits", "{hits}", v as f64);
     }
     if let Some(v) = misses {
-        batch.add_counter(
+        batch.add_counter_one(
             "system.zfs.arc.misses",
             "ZFS ARC misses",
             "{misses}",
-            &[DataPoint {
-                value: v as f64,
-                attrs: vec![],
-            }],
+            v as f64,
         );
     }
 }
 
-/// Parse the content of /proc/spl/kstat/zfs/<pool>/iostats (modern
-/// OpenZFS 3-column `name type data` format) and append per-pool I/O
-/// byte and operation points.
-///
-/// ARC and direct I/O counters are summed together:
-///   read bytes  = arc_read_bytes  + direct_read_bytes
-///   write bytes = arc_write_bytes + direct_write_bytes
-///   read ops    = arc_read_count  + direct_read_count
-///   write ops   = arc_write_count + direct_write_count
+#[optimize(speed)]
+fn parse_pool_iostats_totals(content: &str) -> (u64, u64, u64, u64) {
+    let mut arc_read_count = 0u64;
+    let mut arc_read_bytes = 0u64;
+    let mut arc_write_count = 0u64;
+    let mut arc_write_bytes = 0u64;
+    let mut direct_read_count = 0u64;
+    let mut direct_read_bytes = 0u64;
+    let mut direct_write_count = 0u64;
+    let mut direct_write_bytes = 0u64;
+
+    for line in content.lines().skip(2) {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(name) = fields.next() else { continue };
+        let Some(_ty) = fields.next() else { continue };
+        let Some(val_str) = fields.next() else {
+            continue;
+        };
+        let Ok(value) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match name {
+            "arc_read_count" => arc_read_count = value,
+            "arc_read_bytes" => arc_read_bytes = value,
+            "arc_write_count" => arc_write_count = value,
+            "arc_write_bytes" => arc_write_bytes = value,
+            "direct_read_count" => direct_read_count = value,
+            "direct_read_bytes" => direct_read_bytes = value,
+            "direct_write_count" => direct_write_count = value,
+            "direct_write_bytes" => direct_write_bytes = value,
+            _ => {}
+        }
+    }
+
+    (
+        arc_read_bytes.saturating_add(direct_read_bytes),
+        arc_write_bytes.saturating_add(direct_write_bytes),
+        arc_read_count.saturating_add(direct_read_count),
+        arc_write_count.saturating_add(direct_write_count),
+    )
+}
+
+#[optimize(speed)]
+fn parse_pool_iostats_into(
+    content: &str,
+    pool: &str,
+    io_writer: &mut PointWriter,
+    op_writer: &mut PointWriter,
+) {
+    let (read_bytes, write_bytes, read_ops, write_ops) = parse_pool_iostats_totals(content);
+    if read_bytes > 0 || write_bytes > 0 {
+        io_writer.push(read_bytes as f64, &[("pool", pool), ("direction", "read")]);
+        io_writer.push(
+            write_bytes as f64,
+            &[("pool", pool), ("direction", "write")],
+        );
+    }
+    if read_ops > 0 || write_ops > 0 {
+        op_writer.push(read_ops as f64, &[("pool", pool), ("direction", "read")]);
+        op_writer.push(write_ops as f64, &[("pool", pool), ("direction", "write")]);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn parse_pool_iostats(
     content: &str,
     pool: &str,
     io_points: &mut Vec<DataPoint>,
     op_points: &mut Vec<DataPoint>,
 ) {
-    let mut arc_read_count: Option<u64> = None;
-    let mut arc_read_bytes: Option<u64> = None;
-    let mut arc_write_count: Option<u64> = None;
-    let mut arc_write_bytes: Option<u64> = None;
-    let mut direct_read_count: Option<u64> = None;
-    let mut direct_read_bytes: Option<u64> = None;
-    let mut direct_write_count: Option<u64> = None;
-    let mut direct_write_bytes: Option<u64> = None;
-
-    for (line_num, line) in content.lines().enumerate() {
-        // Skip the two header lines (numeric metadata + "name type data").
-        if line_num < 2 {
-            continue;
-        }
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        if fields.len() < 3 {
-            continue;
-        }
-        let value: u64 = match fields[2].parse() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        match fields[0] {
-            "arc_read_count" => arc_read_count = Some(value),
-            "arc_read_bytes" => arc_read_bytes = Some(value),
-            "arc_write_count" => arc_write_count = Some(value),
-            "arc_write_bytes" => arc_write_bytes = Some(value),
-            "direct_read_count" => direct_read_count = Some(value),
-            "direct_read_bytes" => direct_read_bytes = Some(value),
-            "direct_write_count" => direct_write_count = Some(value),
-            "direct_write_bytes" => direct_write_bytes = Some(value),
-            _ => {}
-        }
-    }
-
-    let read_bytes = arc_read_bytes
-        .unwrap_or(0)
-        .saturating_add(direct_read_bytes.unwrap_or(0));
-    let write_bytes = arc_write_bytes
-        .unwrap_or(0)
-        .saturating_add(direct_write_bytes.unwrap_or(0));
-    let read_ops = arc_read_count
-        .unwrap_or(0)
-        .saturating_add(direct_read_count.unwrap_or(0));
-    let write_ops = arc_write_count
-        .unwrap_or(0)
-        .saturating_add(direct_write_count.unwrap_or(0));
-
+    let (read_bytes, write_bytes, read_ops, write_ops) = parse_pool_iostats_totals(content);
     if read_bytes > 0 || write_bytes > 0 {
         io_points.push(DataPoint {
             value: read_bytes as f64,
@@ -261,30 +233,23 @@ pub(crate) fn parse_pool_iostats(
     }
 }
 
-/// Parse the content of /proc/spl/kstat/zfs/<pool>/io (legacy 4-column
-/// `value name type mtime` format) and append per-pool I/O byte and
-/// operation points. We track `reads`, `writes`, `nread`, and `nwritten`.
-pub(crate) fn parse_pool_io(
-    content: &str,
-    pool: &str,
-    io_points: &mut Vec<DataPoint>,
-    op_points: &mut Vec<DataPoint>,
-) {
-    let mut reads: Option<i64> = None;
-    let mut writes: Option<i64> = None;
-    let mut nread: Option<i64> = None;
-    let mut nwritten: Option<i64> = None;
+#[optimize(speed)]
+fn parse_pool_io_fields(content: &str) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>) {
+    let mut reads = None;
+    let mut writes = None;
+    let mut nread = None;
+    let mut nwritten = None;
 
     for line in content.lines() {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        if fields.len() < 2 {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(val_str) = fields.next() else {
             continue;
-        }
-        let value = match fields[0].parse::<i64>() {
-            Ok(v) => v,
-            Err(_) => continue,
         };
-        match fields[1] {
+        let Some(name) = fields.next() else { continue };
+        let Ok(value) = val_str.parse::<i64>() else {
+            continue;
+        };
+        match name {
             "reads" => reads = Some(value),
             "writes" => writes = Some(value),
             "nread" => nread = Some(value),
@@ -292,7 +257,39 @@ pub(crate) fn parse_pool_io(
             _ => {}
         }
     }
+    (nread, nwritten, reads, writes)
+}
 
+#[optimize(speed)]
+fn parse_pool_io_into(
+    content: &str,
+    pool: &str,
+    io_writer: &mut PointWriter,
+    op_writer: &mut PointWriter,
+) {
+    let (nread, nwritten, reads, writes) = parse_pool_io_fields(content);
+    if let Some(v) = nread {
+        io_writer.push(v as f64, &[("pool", pool), ("direction", "read")]);
+    }
+    if let Some(v) = nwritten {
+        io_writer.push(v as f64, &[("pool", pool), ("direction", "write")]);
+    }
+    if let Some(v) = reads {
+        op_writer.push(v as f64, &[("pool", pool), ("direction", "read")]);
+    }
+    if let Some(v) = writes {
+        op_writer.push(v as f64, &[("pool", pool), ("direction", "write")]);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn parse_pool_io(
+    content: &str,
+    pool: &str,
+    io_points: &mut Vec<DataPoint>,
+    op_points: &mut Vec<DataPoint>,
+) {
+    let (nread, nwritten, reads, writes) = parse_pool_io_fields(content);
     if let Some(v) = nread {
         io_points.push(DataPoint {
             value: v as f64,
@@ -317,13 +314,6 @@ pub(crate) fn parse_pool_io(
             attrs: vec![("pool", pool.into()), ("direction", "write".into())],
         });
     }
-}
-
-/// Read a kstat tree file, trimmed; empty string on any error.
-fn read_file(path: &Path) -> String {
-    std::fs::read_to_string(path)
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

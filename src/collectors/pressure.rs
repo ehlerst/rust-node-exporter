@@ -1,4 +1,4 @@
-use crate::metrics::{DataPoint, MetricBatch};
+use crate::metrics::MetricBatch;
 use std::path::Path;
 
 /// Pressure resources exposed under `/proc/pressure`.
@@ -6,6 +6,7 @@ const RESOURCES: &[&str] = &["cpu", "memory", "io"];
 
 /// Collect Pressure Stall Information (PSI) metrics from
 /// `/proc/pressure/{cpu,memory,io}`.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
     collect_from(Path::new("/proc/pressure"), batch);
 }
@@ -13,13 +14,17 @@ pub fn collect(batch: &mut MetricBatch) {
 /// Read the `cpu`, `memory`, and `io` files from `root` (normally
 /// `/proc/pressure`; unit tests point this at a fixture tree under a
 /// temporary directory instead of the live system).
+#[optimize(speed)]
 pub(crate) fn collect_from(root: &Path, batch: &mut MetricBatch) {
+    let mut path = root.to_path_buf();
     for resource in RESOURCES {
-        let content = read_file(&root.join(resource));
-        if content.trim().is_empty() {
-            continue;
-        }
-        parse_pressure(resource, &content, batch);
+        path.push(resource);
+        super::read_file_with(&path, |content| {
+            if !content.trim().is_empty() {
+                parse_pressure(resource, content, batch);
+            }
+        });
+        path.pop();
     }
 }
 
@@ -35,29 +40,27 @@ pub(crate) fn collect_from(root: &Path, batch: &mut MetricBatch) {
 ///
 /// Lines that do not start with `some` or `full` are ignored, as are
 /// tokens that are not `key=value` pairs or whose value is not numeric.
+#[optimize(speed)]
 pub(crate) fn parse_pressure(resource: &str, content: &str, batch: &mut MetricBatch) {
-    let mut avg_points: Vec<DataPoint> = Vec::with_capacity(6);
-    let mut total_points: Vec<DataPoint> = Vec::with_capacity(2);
+    let mut avg_writer = batch.start_points(6);
+    let mut total_writer = batch.start_points(2);
 
     for line in content.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let (Some(mode), Some(tail)) = (fields.first(), fields.get(1..)) else {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(mode) = fields.next() else {
             continue;
         };
-        let mode = *mode;
         if mode != "some" && mode != "full" {
             continue;
         }
 
         let (mut avg10, mut avg60, mut avg300, mut total) = (0.0_f64, 0.0, 0.0, 0.0);
-        for token in tail {
-            let (key, value) = match token.split_once('=') {
-                Some(kv) => kv,
-                None => continue,
+        for token in fields {
+            let Some((key, value)) = token.split_once('=') else {
+                continue;
             };
-            let value = match value.parse::<f64>() {
-                Ok(v) => v,
-                Err(_) => continue,
+            let Ok(value) = value.parse::<f64>() else {
+                continue;
             };
             match key {
                 "avg10" => avg10 = value,
@@ -68,54 +71,33 @@ pub(crate) fn parse_pressure(resource: &str, content: &str, batch: &mut MetricBa
             }
         }
 
-        avg_points.push(DataPoint {
-            value: avg10,
-            attrs: avg_attrs(resource, mode, "10s"),
-        });
-        avg_points.push(DataPoint {
-            value: avg60,
-            attrs: avg_attrs(resource, mode, "60s"),
-        });
-        avg_points.push(DataPoint {
-            value: avg300,
-            attrs: avg_attrs(resource, mode, "300s"),
-        });
-        total_points.push(DataPoint {
-            value: total,
-            attrs: vec![("resource", resource.to_owned()), ("mode", mode.to_owned())],
-        });
-    }
-
-    if !avg_points.is_empty() {
-        batch.add_gauge(
-            "system.pressure.avg",
-            "Fraction of time tasks were stalled (PSI)",
-            "1",
-            &avg_points,
+        avg_writer.push(
+            avg10,
+            &[("resource", resource), ("mode", mode), ("window", "10s")],
         );
-    }
-    if !total_points.is_empty() {
-        batch.add_counter(
-            "system.pressure.total",
-            "Cumulative time tasks were stalled (PSI)",
-            "us",
-            &total_points,
+        avg_writer.push(
+            avg60,
+            &[("resource", resource), ("mode", mode), ("window", "60s")],
         );
+        avg_writer.push(
+            avg300,
+            &[("resource", resource), ("mode", mode), ("window", "300s")],
+        );
+        total_writer.push(total, &[("resource", resource), ("mode", mode)]);
     }
-}
 
-/// Attributes for a `system.pressure.avg` data point.
-fn avg_attrs(resource: &str, mode: &str, window: &str) -> Vec<(&'static str, String)> {
-    vec![
-        ("resource", resource.to_owned()),
-        ("mode", mode.to_owned()),
-        ("window", window.to_owned()),
-    ]
-}
-
-/// Read a file, returning an empty string on any error.
-fn read_file(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
+    batch.finish_gauge(
+        "system.pressure.avg",
+        "Fraction of time tasks were stalled (PSI)",
+        "1",
+        avg_writer,
+    );
+    batch.finish_counter(
+        "system.pressure.total",
+        "Cumulative time tasks were stalled (PSI)",
+        "us",
+        total_writer,
+    );
 }
 
 #[cfg(test)]

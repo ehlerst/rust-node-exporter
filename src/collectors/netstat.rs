@@ -1,124 +1,128 @@
-use crate::metrics::{DataPoint, MetricBatch};
-use std::collections::HashMap;
+use crate::metrics::MetricBatch;
 
 /// Collect network statistics from /proc/net/snmp.
 ///
 /// Parses paired header/value lines for Tcp and Udp. The first occurrence
 /// of a protocol prefix provides field names; the second provides values.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
-    let content = super::read_proc("/proc/net/snmp");
-    collect_from(&content, batch);
+    super::read_proc_with("/proc/net/snmp", |content| collect_from(content, batch));
 }
 
-/// Parse /proc/net/snmp into a map keyed by "Protocol.FieldName".
-///
-/// The file contains alternating header/value lines for each protocol:
-///   Tcp: Field1 Field2 ...
-///   Tcp: val1 val2 ...
-/// The first occurrence per protocol is treated as the header; the second
-/// as the values.
-fn parse_snmp(content: &str) -> HashMap<String, u64> {
-    let mut map = HashMap::new();
-    // Track seen headers: protocol -> Vec<field_name>
-    let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+#[cfg(test)]
+fn parse_snmp(content: &str) -> std::collections::HashMap<String, u64> {
+    let mut map = std::collections::HashMap::new();
+    let mut tcp_hdr: Option<&str> = None;
+    let mut udp_hdr: Option<&str> = None;
 
     for line in content.lines() {
         let line = line.trim();
-        if line.is_empty() {
+        let Some((prefix, rest)) = line.split_once(':') else {
             continue;
-        }
-        let (prefix, rest) = match line.split_once(':') {
-            Some(p) => p,
-            None => continue,
         };
         let prefix = prefix.trim();
-        // We only care about Tcp and Udp
-        if prefix != "Tcp" && prefix != "Udp" {
-            continue;
-        }
-        let fields: Vec<&str> = rest.split_ascii_whitespace().collect();
-
-        if let Some(hdr) = headers.get(prefix) {
-            // Value line — pair with stored header
-            for (i, val_str) in fields.iter().enumerate() {
-                if let Some(field_name) = hdr.get(i)
-                    && let Ok(v) = val_str.parse::<i64>()
-                {
-                    // Some fields like MaxConn may be -1 (unlimited); clamp to 0
+        let slot = match prefix {
+            "Tcp" => &mut tcp_hdr,
+            "Udp" => &mut udp_hdr,
+            _ => continue,
+        };
+        if let Some(hdr) = *slot {
+            for (field_name, val_str) in hdr
+                .split_ascii_whitespace()
+                .zip(rest.split_ascii_whitespace())
+            {
+                if let Ok(v) = val_str.parse::<i64>() {
                     let v = if v < 0 { 0 } else { v as u64 };
-                    map.insert(format!("{}.{}", prefix, field_name), v);
+                    map.insert(format!("{prefix}.{field_name}"), v);
                 }
             }
         } else {
-            // Header line — store field names
-            let hdr: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
-            headers.insert(prefix.to_string(), hdr);
+            *slot = Some(rest);
         }
     }
     map
 }
 
+#[optimize(speed)]
 fn collect_from(content: &str, batch: &mut MetricBatch) {
-    let map = parse_snmp(content);
+    let mut tcp_hdr: Option<&str> = None;
+    let mut udp_hdr: Option<&str> = None;
 
-    let tcp_fields: &[(&str, &str)] = &[
-        ("ActiveOpens", "active_opens"),
-        ("PassiveOpens", "passive_opens"),
-        ("AttemptFails", "attempt_fails"),
-        ("EstabResets", "estab_resets"),
-        ("CurrEstab", "curr_estab"),
-        ("InSegs", "in_segs"),
-        ("OutSegs", "out_segs"),
-        ("RetransSegs", "retrans_segs"),
-        ("InErrs", "in_errs"),
-        ("OutRsts", "out_rsts"),
-    ];
+    let mut tcp_writer = batch.start_points(10);
+    let mut udp_writer = batch.start_points(4);
 
-    let udp_fields: &[(&str, &str)] = &[
-        ("InDatagrams", "in_datagrams"),
-        ("NoPorts", "no_ports"),
-        ("InErrors", "in_errors"),
-        ("OutDatagrams", "out_datagrams"),
-    ];
-
-    let mut tcp_points: Vec<DataPoint> = Vec::new();
-    for (field, state) in tcp_fields {
-        let key = format!("Tcp.{}", field);
-        if let Some(val) = map.get(&key) {
-            tcp_points.push(DataPoint {
-                value: *val as f64,
-                attrs: vec![("protocol", "tcp".into()), ("state", (*state).into())],
-            });
+    for line in content.lines() {
+        let line = line.trim();
+        let Some((prefix, rest)) = line.split_once(':') else {
+            continue;
+        };
+        match prefix.trim() {
+            "Tcp" => {
+                if let Some(hdr) = tcp_hdr {
+                    for (field, val_str) in hdr
+                        .split_ascii_whitespace()
+                        .zip(rest.split_ascii_whitespace())
+                    {
+                        let state = match field {
+                            "ActiveOpens" => "active_opens",
+                            "PassiveOpens" => "passive_opens",
+                            "AttemptFails" => "attempt_fails",
+                            "EstabResets" => "estab_resets",
+                            "CurrEstab" => "curr_estab",
+                            "InSegs" => "in_segs",
+                            "OutSegs" => "out_segs",
+                            "RetransSegs" => "retrans_segs",
+                            "InErrs" => "in_errs",
+                            "OutRsts" => "out_rsts",
+                            _ => continue,
+                        };
+                        if let Ok(v) = val_str.parse::<i64>() {
+                            let v = if v < 0 { 0 } else { v as u64 };
+                            tcp_writer.push(v as f64, &[("protocol", "tcp"), ("state", state)]);
+                        }
+                    }
+                } else {
+                    tcp_hdr = Some(rest);
+                }
+            }
+            "Udp" => {
+                if let Some(hdr) = udp_hdr {
+                    for (field, val_str) in hdr
+                        .split_ascii_whitespace()
+                        .zip(rest.split_ascii_whitespace())
+                    {
+                        let state = match field {
+                            "InDatagrams" => "in_datagrams",
+                            "NoPorts" => "no_ports",
+                            "InErrors" => "in_errors",
+                            "OutDatagrams" => "out_datagrams",
+                            _ => continue,
+                        };
+                        if let Ok(v) = val_str.parse::<i64>() {
+                            let v = if v < 0 { 0 } else { v as u64 };
+                            udp_writer.push(v as f64, &[("protocol", "udp"), ("state", state)]);
+                        }
+                    }
+                } else {
+                    udp_hdr = Some(rest);
+                }
+            }
+            _ => {}
         }
     }
 
-    let mut udp_points: Vec<DataPoint> = Vec::new();
-    for (field, state) in udp_fields {
-        let key = format!("Udp.{}", field);
-        if let Some(val) = map.get(&key) {
-            udp_points.push(DataPoint {
-                value: *val as f64,
-                attrs: vec![("protocol", "udp".into()), ("state", (*state).into())],
-            });
-        }
-    }
-
-    if !tcp_points.is_empty() {
-        batch.add_counter(
-            "system.network.tcp",
-            "TCP protocol statistics",
-            "{packets}",
-            &tcp_points,
-        );
-    }
-    if !udp_points.is_empty() {
-        batch.add_counter(
-            "system.network.udp",
-            "UDP protocol statistics",
-            "{packets}",
-            &udp_points,
-        );
-    }
+    batch.finish_counter(
+        "system.network.tcp",
+        "TCP protocol statistics",
+        "{packets}",
+        tcp_writer,
+    );
+    batch.finish_counter(
+        "system.network.udp",
+        "UDP protocol statistics",
+        "{packets}",
+        udp_writer,
+    );
 }
 
 #[cfg(test)]

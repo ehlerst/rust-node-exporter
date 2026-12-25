@@ -1,11 +1,12 @@
-use crate::metrics::{DataPoint, MetricBatch};
-use std::path::{Path, PathBuf};
+use crate::metrics::MetricBatch;
+use std::path::Path;
 
 /// Collect Btrfs filesystem metrics from /sys/fs/btrfs.
 ///
 /// Reads allocation bytes (total/used for data, metadata, system) and
 /// per-device error statistics. Gracefully no-ops when the directory
 /// is absent (e.g. no btrfs filesystems mounted). Pure `std::fs` — no FFI.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
     collect_from(Path::new("/sys/fs/btrfs"), batch);
 }
@@ -14,157 +15,135 @@ pub fn collect(batch: &mut MetricBatch) {
 ///
 /// Exposed as `pub(crate)` so unit tests can point it at a fixture tree
 /// under a temporary directory instead of the live system.
+#[optimize(speed)]
 pub(crate) fn collect_from(root: &Path, batch: &mut MetricBatch) {
-    let uuids = match read_dir_paths(root) {
-        Some(dirs) => dirs,
-        None => return,
+    let Ok(uuids) = std::fs::read_dir(root) else {
+        return;
     };
 
-    let mut alloc_points: Vec<DataPoint> = Vec::new();
-    let mut error_points: Vec<DataPoint> = Vec::new();
+    let mut alloc_writer = batch.start_points(12);
+    let mut error_writer = batch.start_points(16);
+    let mut label_buf = String::with_capacity(32);
+    let mut dev_buf = String::with_capacity(32);
 
-    for uuid_dir in &uuids {
+    for uuid_entry in uuids.flatten() {
+        let mut uuid_dir = uuid_entry.path();
         if !uuid_dir.is_dir() {
             continue;
         }
 
-        let uuid = uuid_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let uuid_os = uuid_entry.file_name();
+        let uuid_cow = uuid_os.to_string_lossy();
+        let uuid = uuid_cow.as_ref();
         if uuid.is_empty() {
             continue;
         }
 
-        let label = read_sysfile(&uuid_dir.join("label"));
+        label_buf.clear();
+        uuid_dir.push("label");
+        super::read_file_with(&uuid_dir, |s| label_buf.push_str(s.trim()));
+        uuid_dir.pop();
 
         // ── allocation ──────────────────────────────────────────────
-        let alloc_dir = uuid_dir.join("allocation");
-        for alloc_type in &["data", "metadata", "system"] {
-            let type_dir = alloc_dir.join(alloc_type);
-            let total = read_sysfile_as_u64(&type_dir.join("total_bytes"));
-            let used = read_sysfile_as_u64(&type_dir.join("bytes_used"));
+        uuid_dir.push("allocation");
+        for alloc_type in ["data", "metadata", "system"] {
+            uuid_dir.push(alloc_type);
+            uuid_dir.push("total_bytes");
+            let total = super::read_file_with(&uuid_dir, |s| s.trim().parse::<u64>().ok());
+            uuid_dir.pop();
+            uuid_dir.push("bytes_used");
+            let used = super::read_file_with(&uuid_dir, |s| s.trim().parse::<u64>().ok());
+            uuid_dir.pop();
+            uuid_dir.pop();
 
             if let (Some(t), Some(u)) = (total, used) {
-                let base_attrs: Vec<(&'static str, String)> = vec![
-                    ("uuid", uuid.clone()),
-                    ("label", label.clone()),
-                    ("type", alloc_type.to_string()),
-                ];
-                alloc_points.push(DataPoint {
-                    value: t as f64,
-                    attrs: {
-                        let mut a = base_attrs.clone();
-                        a.push(("state", "total".into()));
-                        a
-                    },
-                });
-                alloc_points.push(DataPoint {
-                    value: u as f64,
-                    attrs: {
-                        let mut a = base_attrs;
-                        a.push(("state", "used".into()));
-                        a
-                    },
-                });
+                alloc_writer.push(
+                    t as f64,
+                    &[
+                        ("uuid", uuid),
+                        ("label", label_buf.as_str()),
+                        ("type", alloc_type),
+                        ("state", "total"),
+                    ],
+                );
+                alloc_writer.push(
+                    u as f64,
+                    &[
+                        ("uuid", uuid),
+                        ("label", label_buf.as_str()),
+                        ("type", alloc_type),
+                        ("state", "used"),
+                    ],
+                );
             }
         }
+        uuid_dir.pop();
 
         // ── devinfo / error_stats ───────────────────────────────────
-        let devinfo_dir = uuid_dir.join("devinfo");
-        let dev_dirs = match read_dir_paths(&devinfo_dir) {
-            Some(dirs) => dirs,
-            None => continue,
+        uuid_dir.push("devinfo");
+        let Ok(dev_dirs) = std::fs::read_dir(&uuid_dir) else {
+            uuid_dir.pop();
+            continue;
         };
 
-        for dev_dir in &dev_dirs {
+        for dev_entry in dev_dirs.flatten() {
+            let mut dev_dir = dev_entry.path();
             if !dev_dir.is_dir() {
                 continue;
             }
 
             // Prefer the `path` file (e.g. "/dev/sda1"); fall back to
             // the directory name (numeric devid).
-            let mut device = read_sysfile(&dev_dir.join("path"));
-            if device.is_empty() {
-                device = dev_dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+            dev_buf.clear();
+            dev_dir.push("path");
+            super::read_file_with(&dev_dir, |s| dev_buf.push_str(s.trim()));
+            dev_dir.pop();
+            if dev_buf.is_empty() {
+                dev_buf.push_str(&dev_entry.file_name().to_string_lossy());
             }
-            if device.is_empty() {
+            if dev_buf.is_empty() {
                 continue;
             }
 
-            let error_stats = read_sysfile(&dev_dir.join("error_stats"));
-            if error_stats.is_empty() {
-                continue;
-            }
-
-            for line in error_stats.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let mut parts = line.split_ascii_whitespace();
-                let err_type = parts.next().unwrap_or("");
-                let count = parts.next().and_then(|s| s.parse::<u64>().ok());
-                if let Some(count) = count {
-                    if err_type.is_empty() {
+            dev_dir.push("error_stats");
+            super::read_file_with(&dev_dir, |error_stats| {
+                for line in error_stats.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
                         continue;
                     }
-                    error_points.push(DataPoint {
-                        value: count as f64,
-                        attrs: vec![
-                            ("uuid", uuid.clone()),
-                            ("label", label.clone()),
-                            ("device", device.clone()),
-                            ("type", err_type.to_string()),
-                        ],
-                    });
+                    let mut parts = line.split_ascii_whitespace();
+                    let Some(err_type) = parts.next() else {
+                        continue;
+                    };
+                    if let Some(count) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
+                        error_writer.push(
+                            count as f64,
+                            &[
+                                ("uuid", uuid),
+                                ("label", label_buf.as_str()),
+                                ("device", dev_buf.as_str()),
+                                ("type", err_type),
+                            ],
+                        );
+                    }
                 }
-            }
+            });
         }
     }
 
-    if !alloc_points.is_empty() {
-        batch.add_gauge(
-            "system.btrfs.allocation.bytes",
-            "Btrfs allocation bytes by type and state",
-            "By",
-            &alloc_points,
-        );
-    }
-    if !error_points.is_empty() {
-        batch.add_counter(
-            "system.btrfs.device.errors",
-            "Btrfs per-device error counters",
-            "{errors}",
-            &error_points,
-        );
-    }
-}
-
-// ── helpers ────────────────────────────────────────────────────────
-
-/// Read directory entries into paths, skipping unreadable entries.
-fn read_dir_paths(dir: &Path) -> Option<Vec<PathBuf>> {
-    std::fs::read_dir(dir)
-        .ok()
-        .map(|entries| entries.filter_map(|e| e.ok().map(|e| e.path())).collect())
-}
-
-/// Read a sysfs attribute file, trimmed; empty string on any error.
-fn read_sysfile(path: &Path) -> String {
-    std::fs::read_to_string(path)
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
-}
-
-/// Read a sysfs attribute file as u64; None on any error.
-fn read_sysfile_as_u64(path: &Path) -> Option<u64> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
+    batch.finish_gauge(
+        "system.btrfs.allocation.bytes",
+        "Btrfs allocation bytes by type and state",
+        "By",
+        alloc_writer,
+    );
+    batch.finish_counter(
+        "system.btrfs.device.errors",
+        "Btrfs per-device error counters",
+        "{errors}",
+        error_writer,
+    );
 }
 
 // ── tests ──────────────────────────────────────────────────────────
@@ -178,6 +157,7 @@ mod tests {
     use crate::proto::opentelemetry::proto::metrics::v1::metric::Data as MetricData;
     use crate::proto::opentelemetry::proto::metrics::v1::number_data_point::Value as PointValue;
     use std::io::Write;
+    use std::path::PathBuf;
 
     /// Build a fixture btrfs sysfs tree under the system temp dir:
     ///

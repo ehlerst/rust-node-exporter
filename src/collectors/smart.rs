@@ -1,4 +1,4 @@
-use crate::metrics::{DataPoint, MetricBatch};
+use crate::metrics::MetricBatch;
 use std::time::{Duration, Instant};
 
 /// Per-device SMART data collected from a single `smartctl -a` invocation.
@@ -31,6 +31,7 @@ pub struct SmartCollector {
 }
 
 impl SmartCollector {
+    #[optimize(size)]
     pub fn new(smart_interval: Duration) -> Self {
         Self {
             smart_interval,
@@ -57,6 +58,7 @@ impl SmartCollector {
 
     // ── internal: system interaction ───────────────────────────────
 
+    #[optimize(size)]
     fn refresh_from_system(&mut self) {
         let scan = match run_smartctl(&["--scan"]) {
             Some(s) => s,
@@ -99,103 +101,75 @@ impl SmartCollector {
         }
     }
 
+    #[optimize(speed)]
     fn emit_cached(&self, batch: &mut MetricBatch) {
-        let mut healthy_points: Vec<DataPoint> = Vec::new();
-        let mut temp_points: Vec<DataPoint> = Vec::new();
-        let mut poh_points: Vec<DataPoint> = Vec::new();
-        let mut realloc_points: Vec<DataPoint> = Vec::new();
-        let mut pending_points: Vec<DataPoint> = Vec::new();
-        let mut uncorrect_points: Vec<DataPoint> = Vec::new();
+        let cap = self.cached.len();
+        let mut healthy_writer = batch.start_points(cap);
+        let mut temp_writer = batch.start_points(cap);
+        let mut poh_writer = batch.start_points(cap);
+        let mut realloc_writer = batch.start_points(cap);
+        let mut pending_writer = batch.start_points(cap);
+        let mut uncorrect_writer = batch.start_points(cap);
 
         for d in &self.cached {
-            let dev_attr = || vec![("device", d.device.clone())];
+            let dev = d.device.as_str();
 
             if let Some(h) = d.data.healthy {
-                healthy_points.push(DataPoint {
-                    value: if h { 1.0 } else { 0.0 },
-                    attrs: dev_attr(),
-                });
+                healthy_writer.push(if h { 1.0 } else { 0.0 }, &[("device", dev)]);
             }
             if let Some(v) = d.data.temperature {
-                temp_points.push(DataPoint {
-                    value: v,
-                    attrs: dev_attr(),
-                });
+                temp_writer.push(v, &[("device", dev)]);
             }
             if let Some(v) = d.data.power_on_hours {
-                poh_points.push(DataPoint {
-                    value: v,
-                    attrs: dev_attr(),
-                });
+                poh_writer.push(v, &[("device", dev)]);
             }
             if let Some(v) = d.data.reallocated_sectors {
-                realloc_points.push(DataPoint {
-                    value: v,
-                    attrs: dev_attr(),
-                });
+                realloc_writer.push(v, &[("device", dev)]);
             }
             if let Some(v) = d.data.pending_sectors {
-                pending_points.push(DataPoint {
-                    value: v,
-                    attrs: dev_attr(),
-                });
+                pending_writer.push(v, &[("device", dev)]);
             }
             if let Some(v) = d.data.uncorrectable_errors {
-                uncorrect_points.push(DataPoint {
-                    value: v,
-                    attrs: dev_attr(),
-                });
+                uncorrect_writer.push(v, &[("device", dev)]);
             }
         }
 
-        if !healthy_points.is_empty() {
-            batch.add_gauge(
-                "system.disk.smart.healthy",
-                "SMART overall health (1 = PASSED, 0 = FAILED)",
-                "1",
-                &healthy_points,
-            );
-        }
-        if !temp_points.is_empty() {
-            batch.add_gauge(
-                "system.disk.smart.temperature",
-                "Drive temperature",
-                "Cel",
-                &temp_points,
-            );
-        }
-        if !poh_points.is_empty() {
-            batch.add_gauge(
-                "system.disk.smart.power_on_hours",
-                "Power-on hours",
-                "h",
-                &poh_points,
-            );
-        }
-        if !realloc_points.is_empty() {
-            batch.add_gauge(
-                "system.disk.smart.reallocated_sectors",
-                "Reallocated sector count",
-                "{sectors}",
-                &realloc_points,
-            );
-        }
-        if !pending_points.is_empty() {
-            batch.add_gauge(
-                "system.disk.smart.pending_sectors",
-                "Pending sector count",
-                "{sectors}",
-                &pending_points,
-            );
-        }
-        if !uncorrect_points.is_empty() {
-            batch.add_gauge(
-                "system.disk.smart.uncorrectable_errors",
-                "Uncorrectable sector errors",
-                "{errors}",
-                &uncorrect_points,
-            );
-        }
+        batch.finish_gauge(
+            "system.disk.smart.healthy",
+            "SMART overall health (1 = PASSED, 0 = FAILED)",
+            "1",
+            healthy_writer,
+        );
+        batch.finish_gauge(
+            "system.disk.smart.temperature",
+            "Drive temperature",
+            "Cel",
+            temp_writer,
+        );
+        batch.finish_gauge(
+            "system.disk.smart.power_on_hours",
+            "Power-on hours",
+            "h",
+            poh_writer,
+        );
+        batch.finish_gauge(
+            "system.disk.smart.reallocated_sectors",
+            "Reallocated sector count",
+            "{sectors}",
+            realloc_writer,
+        );
+        batch.finish_gauge(
+            "system.disk.smart.pending_sectors",
+            "Pending sector count",
+            "{sectors}",
+            pending_writer,
+        );
+        batch.finish_gauge(
+            "system.disk.smart.uncorrectable_errors",
+            "Uncorrectable sector errors",
+            "{errors}",
+            uncorrect_writer,
+        );
     }
 }
 
@@ -204,6 +178,7 @@ impl SmartCollector {
 /// Run `smartctl` with the given arguments. Returns stdout on success,
 /// `None` if the binary is missing, permission denied, or the drive is
 /// in standby (exit code bit 2 set, or "STANDBY" in output).
+#[optimize(size)]
 fn run_smartctl(args: &[&str]) -> Option<String> {
     let output = std::process::Command::new("smartctl")
         .args(args)
@@ -293,6 +268,7 @@ pub(crate) struct ParsedAttrs {
 /// 194  Temperature_Celsius      (preferred over 190)
 /// 197  Current_Pending_Sector
 /// 198  Offline_Uncorrectable
+#[optimize(size)]
 pub(crate) fn parse_smartctl_attrs(output: &str) -> ParsedAttrs {
     let mut attrs = ParsedAttrs::default();
     let mut in_section = false;
@@ -352,6 +328,7 @@ pub(crate) fn parse_smartctl_attrs(output: &str) -> ParsedAttrs {
 ///   Percentage Used:                     2%
 ///   Power On Hours:                     12,345
 ///   Media and Data Integrity Errors:    0
+#[optimize(size)]
 pub(crate) fn parse_nvme_smart(output: &str) -> ParsedAttrs {
     let mut attrs = ParsedAttrs::default();
 

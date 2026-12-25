@@ -1,9 +1,11 @@
-use crate::metrics::{DataPoint, MetricBatch};
+use crate::metrics::MetricBatch;
 
 /// Collect file-descriptor metrics from /proc/sys/fs/file-nr.
+#[optimize(speed)]
 pub fn collect(batch: &mut MetricBatch) {
-    let content = super::read_proc("/proc/sys/fs/file-nr");
-    collect_from(&content, batch);
+    super::read_proc_with("/proc/sys/fs/file-nr", |content| {
+        collect_from(content, batch)
+    });
 }
 
 /// Parse file-nr content: whitespace-separated `allocated unused maximum`.
@@ -11,37 +13,30 @@ pub fn collect(batch: &mut MetricBatch) {
 /// Emits `system.file.descriptors` (gauge) with one data point per
 /// `state` ∈ {allocated, unused, max}. Missing fields (some kernels expose
 /// only two numbers) default to 0; empty content emits nothing.
+#[optimize(speed)]
 fn collect_from(content: &str, batch: &mut MetricBatch) {
-    let fields: Vec<&str> = content.split_whitespace().collect();
-    if fields.is_empty() {
+    let mut fields = content.split_ascii_whitespace();
+    let Some(f0) = fields.next() else {
         return;
-    }
+    };
 
-    let allocated = parse_or_zero(fields[0]);
-    let unused = fields.get(1).copied().map(parse_or_zero).unwrap_or(0.0);
-    let maximum = fields.get(2).copied().map(parse_or_zero).unwrap_or(0.0);
+    let allocated = parse_or_zero(f0);
+    let unused = fields.next().map(parse_or_zero).unwrap_or(0.0);
+    let maximum = fields.next().map(parse_or_zero).unwrap_or(0.0);
 
-    batch.add_gauge(
+    let mut w = batch.start_points(3);
+    w.push(allocated, &[("state", "allocated")]);
+    w.push(unused, &[("state", "unused")]);
+    w.push(maximum, &[("state", "max")]);
+    batch.finish_gauge(
         "system.file.descriptors",
         "File descriptor allocation state",
         "{fds}",
-        &[
-            DataPoint {
-                value: allocated,
-                attrs: vec![("state", "allocated".into())],
-            },
-            DataPoint {
-                value: unused,
-                attrs: vec![("state", "unused".into())],
-            },
-            DataPoint {
-                value: maximum,
-                attrs: vec![("state", "max".into())],
-            },
-        ],
+        w,
     );
 }
 
+#[inline]
 fn parse_or_zero(s: &str) -> f64 {
     s.parse::<f64>().unwrap_or(0.0)
 }

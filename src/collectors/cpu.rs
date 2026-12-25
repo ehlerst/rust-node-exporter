@@ -1,8 +1,8 @@
-use crate::metrics::{DataPoint, MetricBatch};
+use crate::metrics::MetricBatch;
 use std::collections::HashMap;
 
 /// Per-CPU-mode counter values from /proc/stat.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct CpuTimes {
     user: u64,
     nice: u64,
@@ -40,6 +40,7 @@ impl Default for CpuCollector {
 }
 
 impl CpuCollector {
+    #[optimize(size)]
     pub fn new() -> Self {
         let raw = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         let user_hz = if raw > 0 { raw as f64 } else { 100.0 };
@@ -50,9 +51,11 @@ impl CpuCollector {
     }
 
     /// Collect CPU metrics from /proc/stat and /proc/cpuinfo.
+    #[optimize(speed)]
     pub fn collect(&mut self, batch: &mut MetricBatch) {
-        let content = super::read_proc("/proc/stat");
-        self.collect_from_with_hz(&content, self.user_hz, batch);
+        super::read_proc_with("/proc/stat", |content| {
+            self.collect_from_with_hz(content, self.user_hz, batch);
+        });
         self.collect_cpu_count(batch);
     }
 
@@ -61,213 +64,272 @@ impl CpuCollector {
         self.collect_from_with_hz(content, self.user_hz, batch);
     }
 
+    #[optimize(speed)]
     fn collect_from_with_hz(&mut self, content: &str, user_hz: f64, batch: &mut MetricBatch) {
-        let snapshot = parse_cpu_times(content);
-        let ctx_switches = parse_field(content, "ctxt");
-        let interrupts = parse_field(content, "intr");
-        let processes = parse_field(content, "processes");
-        let procs_running = parse_field(content, "procs_running");
-        let procs_blocked = parse_field(content, "procs_blocked");
+        let inv_hz = 1.0 / user_hz;
+        let est_cpus = self.prev.len().max(4);
+        let mut time_writer = batch.start_points(est_cpus * 8);
+        let mut util_writer = batch.start_points(est_cpus);
 
-        // Emit CPU time counters (cumulative), converted from jiffies to seconds.
-        let mut time_points: Vec<DataPoint> = Vec::with_capacity(snapshot.len() * 8);
-        for (cpu_name, times) in &snapshot {
-            for (state, value) in [
-                ("user", times.user),
-                ("nice", times.nice),
-                ("system", times.system),
-                ("idle", times.idle),
-                ("iowait", times.iowait),
-                ("irq", times.irq),
-                ("softirq", times.softirq),
-                ("steal", times.steal),
-            ] {
-                time_points.push(DataPoint {
-                    value: value as f64 / user_hz,
-                    attrs: vec![("cpu", cpu_name.clone()), ("state", state.into())],
-                });
+        let mut ctx_switches = 0u64;
+        let mut interrupts = 0u64;
+        let mut processes = 0u64;
+        let mut procs_running = 0u64;
+        let mut procs_blocked = 0u64;
+
+        for line in content.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let Some(key) = fields.next() else {
+                continue;
+            };
+            if key.starts_with("cpu") {
+                let Some(user) = fields.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let Some(nice) = fields.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let Some(system) = fields.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let Some(idle) = fields.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let Some(iowait) = fields.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let Some(irq) = fields.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let Some(softirq) = fields.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let steal = fields
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+
+                let times = CpuTimes {
+                    user,
+                    nice,
+                    system,
+                    idle,
+                    iowait,
+                    irq,
+                    softirq,
+                    steal,
+                };
+
+                for (state, value) in [
+                    ("user", times.user),
+                    ("nice", times.nice),
+                    ("system", times.system),
+                    ("idle", times.idle),
+                    ("iowait", times.iowait),
+                    ("irq", times.irq),
+                    ("softirq", times.softirq),
+                    ("steal", times.steal),
+                ] {
+                    time_writer.push(value as f64 * inv_hz, &[("cpu", key), ("state", state)]);
+                }
+
+                let util = if let Some(prev) = self.prev.get_mut(key) {
+                    let delta_total = times.total().saturating_sub(prev.total()) as f64;
+                    let delta_idle = times.idle.saturating_sub(prev.idle) as f64;
+                    *prev = times;
+                    if delta_total > 0.0 {
+                        (delta_total - delta_idle) / delta_total
+                    } else {
+                        0.0
+                    }
+                } else {
+                    self.prev.insert(key.to_owned(), times);
+                    0.0
+                };
+                util_writer.push(util, &[("cpu", key)]);
+            } else {
+                match key {
+                    "ctxt" => {
+                        ctx_switches = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    }
+                    "intr" => {
+                        interrupts = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    }
+                    "processes" => {
+                        processes = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    }
+                    "procs_running" => {
+                        procs_running = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    }
+                    "procs_blocked" => {
+                        procs_blocked = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    }
+                    _ => {}
+                }
             }
         }
-        if !time_points.is_empty() {
-            batch.add_counter(
-                "system.cpu.time",
-                "CPU time in each mode",
-                "s",
-                &time_points,
-            );
-        }
 
-        // Emit CPU utilization (gauge, computed from deltas)
-        let mut util_points: Vec<DataPoint> = Vec::with_capacity(snapshot.len());
-        for (cpu_name, times) in &snapshot {
-            let util = if let Some(prev) = self.prev.get(cpu_name) {
-                let delta_total = times.total().saturating_sub(prev.total()) as f64;
-                let delta_idle = times.idle.saturating_sub(prev.idle) as f64;
-                if delta_total > 0.0 {
-                    (delta_total - delta_idle) / delta_total
-                } else {
-                    0.0
-                }
-            } else {
-                0.0 // first scrape — no delta available
-            };
-            util_points.push(DataPoint {
-                value: util,
-                attrs: vec![("cpu", cpu_name.clone())],
-            });
-        }
-        if !util_points.is_empty() {
-            batch.add_gauge(
-                "system.cpu.utilization",
-                "CPU utilization (fraction 0-1)",
-                "1",
-                &util_points,
-            );
-        }
+        batch.finish_counter("system.cpu.time", "CPU time in each mode", "s", time_writer);
+        batch.finish_gauge(
+            "system.cpu.utilization",
+            "CPU utilization (fraction 0-1)",
+            "1",
+            util_writer,
+        );
 
         // Misc system stats
-        batch.add_counter(
+        batch.add_counter_one(
             "system.cpu.context_switches",
             "Context switches",
             "{switches}",
-            &[DataPoint {
-                value: ctx_switches as f64,
-                attrs: vec![],
-            }],
+            ctx_switches as f64,
         );
-        batch.add_counter(
+        batch.add_counter_one(
             "system.cpu.interrupts",
             "Interrupts serviced",
             "{interrupts}",
-            &[DataPoint {
-                value: interrupts as f64,
-                attrs: vec![],
-            }],
+            interrupts as f64,
         );
-        batch.add_counter(
+        batch.add_counter_one(
             "system.cpu.processes",
             "Processes created",
             "{processes}",
-            &[DataPoint {
-                value: processes as f64,
-                attrs: vec![],
-            }],
+            processes as f64,
         );
-        batch.add_gauge(
+        batch.add_gauge_one(
             "system.cpu.processes_running",
             "Currently runnable processes",
             "{processes}",
-            &[DataPoint {
-                value: procs_running as f64,
-                attrs: vec![],
-            }],
+            procs_running as f64,
         );
-        batch.add_gauge(
+        batch.add_gauge_one(
             "system.cpu.processes_blocked",
             "Currently blocked processes",
             "{processes}",
-            &[DataPoint {
-                value: procs_blocked as f64,
-                attrs: vec![],
-            }],
+            procs_blocked as f64,
         );
-
-        // Save snapshot for next scrape
-        self.prev = snapshot;
     }
 
+    #[optimize(speed)]
     fn collect_cpu_count(&self, batch: &mut MetricBatch) {
-        let content = super::read_proc("/proc/cpuinfo");
-        let (physical, logical) = count_cpus(&content);
+        let (physical, logical) = super::read_proc_with("/proc/cpuinfo", count_cpus);
 
-        batch.add_gauge(
+        batch.add_gauge_one(
             "system.cpu.physical.count",
             "Physical CPU cores",
             "{cpu}",
-            &[DataPoint {
-                value: physical as f64,
-                attrs: vec![],
-            }],
+            physical as f64,
         );
-        batch.add_gauge(
+        batch.add_gauge_one(
             "system.cpu.logical.count",
             "Logical CPUs",
             "{cpu}",
-            &[DataPoint {
-                value: logical as f64,
-                attrs: vec![],
-            }],
+            logical as f64,
         );
     }
 }
 
 /// Parse /proc/stat into per-CPU CpuTimes.
+#[cfg(test)]
 fn parse_cpu_times(content: &str) -> HashMap<String, CpuTimes> {
     let mut map = HashMap::new();
     for line in content.lines() {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        if fields.len() < 8 {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(key) = fields.next() else {
             continue;
-        }
-        if !fields[0].starts_with("cpu") {
-            continue;
-        }
-        let name = fields[0].to_string();
-        let times = CpuTimes {
-            user: fields.get(1).and_then(|s| s.parse().ok()).unwrap_or(0),
-            nice: fields.get(2).and_then(|s| s.parse().ok()).unwrap_or(0),
-            system: fields.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
-            idle: fields.get(4).and_then(|s| s.parse().ok()).unwrap_or(0),
-            iowait: fields.get(5).and_then(|s| s.parse().ok()).unwrap_or(0),
-            irq: fields.get(6).and_then(|s| s.parse().ok()).unwrap_or(0),
-            softirq: fields.get(7).and_then(|s| s.parse().ok()).unwrap_or(0),
-            steal: fields.get(8).and_then(|s| s.parse().ok()).unwrap_or(0),
         };
-        map.insert(name, times);
+        if !key.starts_with("cpu") {
+            continue;
+        }
+        let Some(user) = fields.next().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        let Some(nice) = fields.next().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        let Some(system) = fields.next().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        let Some(idle) = fields.next().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        let Some(iowait) = fields.next().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        let Some(irq) = fields.next().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        let Some(softirq) = fields.next().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        let steal = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        map.insert(
+            key.to_owned(),
+            CpuTimes {
+                user,
+                nice,
+                system,
+                idle,
+                iowait,
+                irq,
+                softirq,
+                steal,
+            },
+        );
     }
     map
 }
 
 /// Parse a single u64 field from /proc/stat (e.g. "ctxt 12345").
+#[cfg(test)]
 fn parse_field(content: &str, key: &str) -> u64 {
     for line in content.lines() {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        if fields.first() == Some(&key) {
-            return fields.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let mut fields = line.split_ascii_whitespace();
+        if fields.next() == Some(key) {
+            return fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         }
     }
     0
 }
 
 /// Count physical and logical CPUs from /proc/cpuinfo.
+#[optimize(speed)]
 fn count_cpus(content: &str) -> (u64, u64) {
     let mut logical = 0u64;
-    let mut physical_ids: Vec<u64> = Vec::new();
+    let mut seen_sockets: [u64; 16] = [0; 16];
+    let mut seen_len = 0usize;
+    let mut extra_sockets: Vec<u64> = Vec::new();
     let mut cores_per_socket = 0u64;
 
     for line in content.lines() {
         if line.starts_with("processor") {
             logical += 1;
-        }
-        if line.starts_with("physical id")
-            && let Some(id) = line.split(':').nth(1).and_then(|s| s.trim().parse().ok())
-            && !physical_ids.contains(&id)
+        } else if line.starts_with("physical id")
+            && let Some((_, val)) = line.split_once(':')
+            && let Ok(id) = val.trim().parse::<u64>()
         {
-            physical_ids.push(id);
-        }
-        if line.starts_with("cpu cores") && cores_per_socket == 0 {
-            cores_per_socket = line
-                .split(':')
-                .nth(1)
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(0);
+            let exists = seen_sockets[..seen_len].contains(&id) || extra_sockets.contains(&id);
+            if !exists {
+                if seen_len < seen_sockets.len() {
+                    seen_sockets[seen_len] = id;
+                    seen_len += 1;
+                } else {
+                    extra_sockets.push(id);
+                }
+            }
+        } else if line.starts_with("cpu cores")
+            && cores_per_socket == 0
+            && let Some((_, val)) = line.split_once(':')
+        {
+            cores_per_socket = val.trim().parse().unwrap_or(0);
         }
     }
 
+    let socket_count = (seen_len + extra_sockets.len()).max(1) as u64;
     let physical = if cores_per_socket > 0 {
-        cores_per_socket * physical_ids.len().max(1) as u64
+        cores_per_socket * socket_count
     } else {
-        physical_ids.len().max(1) as u64
+        socket_count
     };
 
     (physical, logical)

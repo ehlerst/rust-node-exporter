@@ -1,5 +1,7 @@
-use crate::metrics::{DataPoint, MetricBatch};
+use crate::metrics::MetricBatch;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::Path;
 
 /// Opt-in per-process collector (NOT in `ALL_COLLECTORS`; enable with
@@ -26,6 +28,7 @@ impl ProcessCollector {
     /// `patterns` is the raw `--process-names` value (comma-separated
     /// wildcard patterns matched against `comm`). Empty = top-N-by-RSS mode
     /// using `top_n` groups.
+    #[optimize(size)]
     pub fn new(patterns: &str, top_n: usize) -> Self {
         let parsed: Vec<String> = patterns
             .split(',')
@@ -85,6 +88,7 @@ struct ProcGroup {
 /// the *normalized* process name (see `normalize_process_name`); when empty,
 /// the top `top_n` groups by aggregated RSS are emitted. `user_hz` converts
 /// clock ticks to seconds (tests pass a known value).
+#[optimize(speed)]
 pub(crate) fn collect_from(
     proc_root: &Path,
     patterns: &[String],
@@ -93,37 +97,74 @@ pub(crate) fn collect_from(
     batch: &mut MetricBatch,
 ) {
     let mut groups: BTreeMap<String, ProcGroup> = BTreeMap::new();
+    let mut dir = proc_root.to_path_buf();
+    let mut pid_str = String::with_capacity(12);
+    let mut comm_buf = String::with_capacity(64);
+    let mut cmdline_buf = Vec::with_capacity(256);
+    let mut text_buf = String::with_capacity(1024);
 
     for pid in list_pids(proc_root) {
-        let dir = proc_root.join(pid.to_string());
+        pid_str.clear();
+        let _ = write!(&mut pid_str, "{pid}");
+        dir.push(&pid_str);
 
-        let comm = match read_comm(proc_root, pid) {
-            Some(c) => c,
-            None => continue, // vanished or unreadable
+        dir.push("comm");
+        comm_buf.clear();
+        let comm_ok = read_file_into(&dir, &mut comm_buf);
+        dir.pop();
+        let comm = comm_buf.trim();
+        if !comm_ok || comm.is_empty() {
+            dir.pop();
+            continue; // vanished or unreadable
+        }
+
+        dir.push("cmdline");
+        cmdline_buf.clear();
+        let _ = read_bytes_into(&dir, &mut cmdline_buf);
+        dir.pop();
+        let name = normalize_process_name(comm, &cmdline_buf);
+
+        dir.push("stat");
+        text_buf.clear();
+        let stat = if read_file_into(&dir, &mut text_buf) {
+            parse_stat(text_buf.lines().next().unwrap_or(""))
+        } else {
+            None
         };
-        let cmdline = read_cmdline(proc_root, pid).unwrap_or_default();
-        let name = normalize_process_name(&comm, &cmdline);
-
-        let stat = match read_file(&dir.join("stat"))
-            .and_then(|content| parse_stat(content.lines().next().unwrap_or("")))
-        {
-            Some(fields) => fields,
-            None => continue,
+        dir.pop();
+        let Some(stat) = stat else {
+            dir.pop();
+            continue;
         };
 
-        let status = read_file(&dir.join("status"))
-            .as_deref()
-            .and_then(parse_status)
-            .unwrap_or_default();
+        dir.push("status");
+        text_buf.clear();
+        let status = if read_file_into(&dir, &mut text_buf) {
+            parse_status(&text_buf).unwrap_or_default()
+        } else {
+            StatusFields::default()
+        };
+        dir.pop();
 
         // `/proc/<pid>/io` and `/proc/<pid>/fd` are readable only by the
         // process owner (or root). EACCES is expected for a non-root exporter;
         // such processes contribute zero to those metrics rather than error.
-        let io = read_file(&dir.join("io")).as_deref().and_then(parse_io);
-        let fds = count_fd_entries(&dir.join("fd"));
+        dir.push("io");
+        text_buf.clear();
+        let io = if read_file_into(&dir, &mut text_buf) {
+            parse_io(&text_buf)
+        } else {
+            None
+        };
+        dir.pop();
 
-        let group = groups.entry(name.clone()).or_insert_with(|| ProcGroup {
-            name: name.clone(),
+        dir.push("fd");
+        let fds = count_fd_entries(&dir);
+        dir.pop();
+        dir.pop();
+
+        let group = groups.entry(name).or_insert_with_key(|k| ProcGroup {
+            name: k.clone(),
             ..Default::default()
         });
         group.count += 1;
@@ -161,7 +202,8 @@ pub(crate) fn collect_from(
                 .cmp(&a.rss_bytes)
                 .then_with(|| a.name.cmp(&b.name))
         });
-        ranked.into_iter().take(top_n).collect()
+        ranked.truncate(top_n);
+        ranked
     } else {
         groups
             .values()
@@ -173,145 +215,116 @@ pub(crate) fn collect_from(
         return;
     }
 
-    let mut cpu_points: Vec<DataPoint> = Vec::with_capacity(selected.len() * 4);
-    let mut usage_points: Vec<DataPoint> = Vec::with_capacity(selected.len());
-    let mut vsize_points: Vec<DataPoint> = Vec::with_capacity(selected.len());
-    let mut swap_points: Vec<DataPoint> = Vec::with_capacity(selected.len());
-    let mut disk_io_points: Vec<DataPoint> = Vec::with_capacity(selected.len() * 2);
-    let mut disk_ops_points: Vec<DataPoint> = Vec::with_capacity(selected.len() * 2);
-    let mut fd_points: Vec<DataPoint> = Vec::with_capacity(selected.len());
-    let mut thread_points: Vec<DataPoint> = Vec::with_capacity(selected.len());
-    let mut count_points: Vec<DataPoint> = Vec::with_capacity(selected.len());
+    let inv_hz = 1.0 / user_hz;
+    let mut cpu_writer = batch.start_points(selected.len() * 4);
+    let mut usage_writer = batch.start_points(selected.len());
+    let mut vsize_writer = batch.start_points(selected.len());
+    let mut swap_writer = batch.start_points(selected.len());
+    let mut disk_io_writer = batch.start_points(selected.len() * 2);
+    let mut disk_ops_writer = batch.start_points(selected.len() * 2);
+    let mut fd_writer = batch.start_points(selected.len());
+    let mut thread_writer = batch.start_points(selected.len());
+    let mut count_writer = batch.start_points(selected.len());
 
     for group in selected {
-        let name = group.name.clone();
+        let name = group.name.as_str();
 
-        cpu_points.push(DataPoint {
-            value: group.utime_ticks as f64 / user_hz,
-            attrs: vec![("process_name", name.clone()), ("state", "user".into())],
-        });
-        cpu_points.push(DataPoint {
-            value: group.stime_ticks as f64 / user_hz,
-            attrs: vec![("process_name", name.clone()), ("state", "system".into())],
-        });
-        cpu_points.push(DataPoint {
-            value: group.cutime_ticks as f64 / user_hz,
-            attrs: vec![
-                ("process_name", name.clone()),
-                ("state", "user_children".into()),
-            ],
-        });
-        cpu_points.push(DataPoint {
-            value: group.cstime_ticks as f64 / user_hz,
-            attrs: vec![
-                ("process_name", name.clone()),
-                ("state", "system_children".into()),
-            ],
-        });
+        cpu_writer.push(
+            group.utime_ticks as f64 * inv_hz,
+            &[("process_name", name), ("state", "user")],
+        );
+        cpu_writer.push(
+            group.stime_ticks as f64 * inv_hz,
+            &[("process_name", name), ("state", "system")],
+        );
+        cpu_writer.push(
+            group.cutime_ticks as f64 * inv_hz,
+            &[("process_name", name), ("state", "user_children")],
+        );
+        cpu_writer.push(
+            group.cstime_ticks as f64 * inv_hz,
+            &[("process_name", name), ("state", "system_children")],
+        );
 
-        usage_points.push(DataPoint {
-            value: group.rss_bytes as f64,
-            attrs: vec![("process_name", name.clone())],
-        });
-        vsize_points.push(DataPoint {
-            value: group.vsize_bytes as f64,
-            attrs: vec![("process_name", name.clone())],
-        });
-        swap_points.push(DataPoint {
-            value: group.swap_bytes as f64,
-            attrs: vec![("process_name", name.clone())],
-        });
+        usage_writer.push(group.rss_bytes as f64, &[("process_name", name)]);
+        vsize_writer.push(group.vsize_bytes as f64, &[("process_name", name)]);
+        swap_writer.push(group.swap_bytes as f64, &[("process_name", name)]);
 
-        disk_io_points.push(DataPoint {
-            value: group.read_bytes as f64,
-            attrs: vec![("process_name", name.clone()), ("direction", "read".into())],
-        });
-        disk_io_points.push(DataPoint {
-            value: group.write_bytes as f64,
-            attrs: vec![
-                ("process_name", name.clone()),
-                ("direction", "write".into()),
-            ],
-        });
-        disk_ops_points.push(DataPoint {
-            value: group.syscr as f64,
-            attrs: vec![("process_name", name.clone()), ("direction", "read".into())],
-        });
-        disk_ops_points.push(DataPoint {
-            value: group.syscw as f64,
-            attrs: vec![
-                ("process_name", name.clone()),
-                ("direction", "write".into()),
-            ],
-        });
+        disk_io_writer.push(
+            group.read_bytes as f64,
+            &[("process_name", name), ("direction", "read")],
+        );
+        disk_io_writer.push(
+            group.write_bytes as f64,
+            &[("process_name", name), ("direction", "write")],
+        );
+        disk_ops_writer.push(
+            group.syscr as f64,
+            &[("process_name", name), ("direction", "read")],
+        );
+        disk_ops_writer.push(
+            group.syscw as f64,
+            &[("process_name", name), ("direction", "write")],
+        );
 
-        fd_points.push(DataPoint {
-            value: group.fds as f64,
-            attrs: vec![("process_name", name.clone())],
-        });
-        thread_points.push(DataPoint {
-            value: group.threads as f64,
-            attrs: vec![("process_name", name.clone())],
-        });
-        count_points.push(DataPoint {
-            value: group.count as f64,
-            attrs: vec![("process_name", name)],
-        });
+        fd_writer.push(group.fds as f64, &[("process_name", name)]);
+        thread_writer.push(group.threads as f64, &[("process_name", name)]);
+        count_writer.push(group.count as f64, &[("process_name", name)]);
     }
 
-    batch.add_counter(
+    batch.finish_counter(
         "system.process.cpu.time",
         "Process CPU time",
         "s",
-        &cpu_points,
+        cpu_writer,
     );
-    batch.add_gauge(
+    batch.finish_gauge(
         "system.process.memory.usage",
         "Process resident memory usage",
         "By",
-        &usage_points,
+        usage_writer,
     );
-    batch.add_gauge(
+    batch.finish_gauge(
         "system.process.memory.virtual",
         "Process virtual memory size",
         "By",
-        &vsize_points,
+        vsize_writer,
     );
-    batch.add_gauge(
+    batch.finish_gauge(
         "system.process.memory.swap",
         "Process swapped-out memory",
         "By",
-        &swap_points,
+        swap_writer,
     );
-    batch.add_counter(
+    batch.finish_counter(
         "system.process.disk.io",
         "Process disk I/O bytes",
         "By",
-        &disk_io_points,
+        disk_io_writer,
     );
-    batch.add_counter(
+    batch.finish_counter(
         "system.process.disk.operations",
         "Process disk I/O operations",
         "{ops}",
-        &disk_ops_points,
+        disk_ops_writer,
     );
-    batch.add_gauge(
+    batch.finish_gauge(
         "system.process.open_file_descriptors",
         "Process open file descriptors",
         "{fds}",
-        &fd_points,
+        fd_writer,
     );
-    batch.add_gauge(
+    batch.finish_gauge(
         "system.process.threads",
         "Process thread count",
         "{threads}",
-        &thread_points,
+        thread_writer,
     );
-    batch.add_gauge(
+    batch.finish_gauge(
         "system.process.count",
         "Number of processes in the group",
         "{processes}",
-        &count_points,
+        count_writer,
     );
 }
 
@@ -330,17 +343,18 @@ pub(crate) struct StatFields {
 /// parentheses, so the line is split on the LAST `)`, not the first. After
 /// the closing paren the fields are whitespace-separated with `state` at
 /// index 0; utime/stime/cutime/cstime sit at indices 11..=14.
+#[optimize(speed)]
 pub(crate) fn parse_stat(line: &str) -> Option<StatFields> {
     let open = line.find('(')?;
     let close = line.rfind(')')?;
     if close <= open {
         return None;
     }
-    let rest: Vec<&str> = line[close + 1..].split_ascii_whitespace().collect();
-    let utime = rest.get(11)?.parse::<u64>().ok()?;
-    let stime = rest.get(12)?.parse::<u64>().ok()?;
-    let cutime = rest.get(13)?.parse::<i64>().ok()?;
-    let cstime = rest.get(14)?.parse::<i64>().ok()?;
+    let mut rest = line[close + 1..].split_ascii_whitespace().skip(11);
+    let utime = rest.next()?.parse::<u64>().ok()?;
+    let stime = rest.next()?.parse::<u64>().ok()?;
+    let cutime = rest.next()?.parse::<i64>().ok()?;
+    let cstime = rest.next()?.parse::<i64>().ok()?;
     Some(StatFields {
         utime_ticks: utime,
         stime_ticks: stime,
@@ -467,11 +481,15 @@ fn is_browser_tab_name(name: &str) -> bool {
     after.is_empty() || after.starts_with(' ')
 }
 
-/// Simple glob match where `*` matches any run of characters (including
-/// empty). No regex, no character classes.
+/// Simple zero-allocation glob match where `*` matches any run of characters
+/// (including empty). No regex, no character classes.
+///
+/// Byte-slice matching is UTF-8 safe because `b'*'` (0x2A) is ASCII and can
+/// never appear inside a multi-byte UTF-8 sequence.
+#[optimize(speed)]
 pub(crate) fn glob_match(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let n: Vec<char> = name.chars().collect();
+    let p = pattern.as_bytes();
+    let n = name.as_bytes();
     let (mut i, mut j) = (0usize, 0usize);
     let mut last_star: Option<usize> = None;
     let mut backtrack_name_pos = 0usize;
@@ -480,7 +498,7 @@ pub(crate) fn glob_match(pattern: &str, name: &str) -> bool {
         if i < p.len() && p[i] == n[j] {
             i += 1;
             j += 1;
-        } else if i < p.len() && p[i] == '*' {
+        } else if i < p.len() && p[i] == b'*' {
             last_star = Some(i);
             backtrack_name_pos = j;
             i += 1;
@@ -492,13 +510,14 @@ pub(crate) fn glob_match(pattern: &str, name: &str) -> bool {
             return false;
         }
     }
-    while i < p.len() && p[i] == '*' {
+    while i < p.len() && p[i] == b'*' {
         i += 1;
     }
     i == p.len()
 }
 
 /// True when `comm` matches any of the wildcard `patterns`.
+#[optimize(speed)]
 pub(crate) fn match_pattern(comm: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|p| glob_match(p, comm))
 }
@@ -506,27 +525,31 @@ pub(crate) fn match_pattern(comm: &str, patterns: &[String]) -> bool {
 /// List PIDs under a procfs root: directory entries whose name is purely
 /// ASCII digits, sorted ascending. Non-numeric entries (`cpuinfo`, `net`,
 /// `not-a-pid`, …) are ignored.
+#[optimize(speed)]
 pub(crate) fn list_pids(proc_root: &Path) -> Vec<u32> {
-    let entries = match std::fs::read_dir(proc_root) {
-        Ok(entries) => entries,
-        Err(_) => return Vec::new(),
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return Vec::new();
     };
-    let mut pids: Vec<u32> = entries
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            name.parse::<u32>().ok()
-        })
-        .collect();
+    let mut pids: Vec<u32> = Vec::with_capacity(256);
+    for entry in entries.flatten() {
+        let os_name = entry.file_name();
+        let bytes = os_name.as_encoded_bytes();
+        if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(s) = std::str::from_utf8(bytes)
+            && let Ok(pid) = s.parse::<u32>()
+        {
+            pids.push(pid);
+        }
+    }
     pids.sort_unstable();
     pids
 }
 
 /// Read `/proc/<pid>/comm` (the command name), trimmed. `None` when the
 /// file is missing, unreadable, or empty.
+#[cfg(test)]
 pub(crate) fn read_comm(proc_root: &Path, pid: u32) -> Option<String> {
     let content = std::fs::read_to_string(proc_root.join(pid.to_string()).join("comm")).ok()?;
     let trimmed = content.trim();
@@ -535,34 +558,40 @@ pub(crate) fn read_comm(proc_root: &Path, pid: u32) -> Option<String> {
 
 /// Count the entries of `/proc/<pid>/fd` (open file descriptors). `None` on
 /// any read error — notably EACCES when the process belongs to another user.
+#[optimize(speed)]
 fn count_fd_entries(fd_dir: &Path) -> Option<u64> {
     let entries = std::fs::read_dir(fd_dir).ok()?;
     Some(entries.filter(|e| e.is_ok()).count() as u64)
 }
 
-/// Read a file into a String; `None` on any error (missing file, EACCES, …).
-fn read_file(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok()
+#[optimize(speed)]
+fn read_file_into(path: &Path, buf: &mut String) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    f.read_to_string(buf).is_ok()
 }
 
-/// Read `/proc/<pid>/cmdline` as raw bytes (NUL-separated arguments).
-/// `None` when the file is missing or unreadable.
-fn read_cmdline(proc_root: &Path, pid: u32) -> Option<Vec<u8>> {
-    std::fs::read(proc_root.join(pid.to_string()).join("cmdline")).ok()
+#[optimize(speed)]
+fn read_bytes_into(path: &Path, buf: &mut Vec<u8>) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    f.read_to_end(buf).is_ok()
 }
 
 /// Extract argv[0] from NUL-separated cmdline bytes. Returns the first
 /// NUL-terminated segment with trailing whitespace stripped.
 /// Returns `None` when cmdline is empty or argv[0] is empty/whitespace.
+#[optimize(speed)]
 fn extract_argv0(cmdline_raw: &[u8]) -> Option<&str> {
     if cmdline_raw.is_empty() {
         return None;
     }
-    let end = cmdline_raw
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(cmdline_raw.len());
-    let arg = &cmdline_raw[..end];
+    let arg = match cmdline_raw.split_once(|&b| b == 0) {
+        Some((first, _)) => first,
+        None => cmdline_raw,
+    };
     let s = std::str::from_utf8(arg).ok()?;
     let trimmed = s.trim_end();
     if trimmed.is_empty() {

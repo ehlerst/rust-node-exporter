@@ -21,6 +21,7 @@ impl OtlpExporter {
     /// Uses TCP and HTTP/2 keep-alive to keep the persistent HTTP/2 channel
     /// healthy across idle periods between scrapes, and `connect_lazy()` so
     /// transient collector outages at startup do not fail initialization.
+    #[optimize(size)]
     pub async fn connect(
         endpoint: String,
         timeout: Duration,
@@ -41,6 +42,7 @@ impl OtlpExporter {
     ///
     /// Errors are logged but not propagated — the exporter treats all failures
     /// as non-fatal. The caller should continue the collection loop.
+    #[inline]
     pub async fn push(&mut self, request: ExportMetricsServiceRequest) {
         match tokio::time::timeout(self.timeout, self.client.export(request)).await {
             Ok(Ok(_response)) => {
